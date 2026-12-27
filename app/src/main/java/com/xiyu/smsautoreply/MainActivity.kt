@@ -95,6 +95,7 @@ fun AutoReplyHomeScreen(
     var masterEnabled by remember { mutableStateOf(RuleEngine.masterEnabled) }
     var rules by remember { mutableStateOf(RuleEngine.getRules()) }
     var editingRule by remember { mutableStateOf<KeywordRule?>(null) }
+    var quickRosterRule by remember { mutableStateOf<KeywordRule?>(null) }
     var showSmartTeach by remember { mutableStateOf(false) }
     var showEditor by remember { mutableStateOf(false) }
     var showTester by remember { mutableStateOf(false) }
@@ -148,7 +149,7 @@ fun AutoReplyHomeScreen(
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                     Text(
-                        text = "不用设任何公式！点选刚收到的真短信，直接写出你想回的话（如“同意 839204”或“同意 6 位数字”），助手自己就能学会以后怎么抓数字、怎么自动回。",
+                        text = "点选收到的真短信，直接写出你想回的话（如“同意 839204”或“同意 6 位数字”），还能在同条规则里批量添加认可的姓名名单！",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
@@ -210,6 +211,9 @@ fun AutoReplyHomeScreen(
                             onToggle = { enabled ->
                                 RuleEngine.toggleRule(context, rule.id, enabled)
                                 refreshRules()
+                            },
+                            onManageRoster = {
+                                quickRosterRule = rule
                             },
                             onClick = {
                                 editingRule = rule
@@ -280,9 +284,217 @@ fun AutoReplyHomeScreen(
         )
     }
 
+    if (quickRosterRule != null) {
+        QuickManageNamesDialog(
+            rule = quickRosterRule!!,
+            onDismiss = { quickRosterRule = null },
+            onSaveRoster = { updatedNames, updatedPrefix ->
+                val target = quickRosterRule!!
+                val cleanedKeywords = SmartRuleLearner.stripNamesFromKeywords(target.keywords, updatedNames)
+                    .ifEmpty { target.keywords }
+                RuleEngine.saveRule(
+                    context,
+                    target.copy(
+                        keywords = cleanedKeywords,
+                        approvedNames = updatedNames,
+                        nameFieldPrefix = updatedPrefix
+                    )
+                )
+                refreshRules()
+                quickRosterRule = null
+                Toast.makeText(
+                    context,
+                    if (updatedNames.isEmpty()) "已取消姓名限制（对所有人回复）"
+                    else "已更新认可名单（共 ${updatedNames.size} 人）",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        )
+    }
+
     if (showTester) {
         TestMatchDialog(onDismiss = { showTester = false })
     }
+}
+
+/**
+ * 通用的“认可人员姓名名单”批量录入与管理组件：
+ * 支持空格、逗号、顿号、分号或换行一次性粘贴/添加几十个名字，并自动展开标签展示。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ApprovedNamesEditorSection(
+    approvedNames: List<String>,
+    onNamesChange: (List<String>) -> Unit,
+    pendingBatchInput: String,
+    onPendingBatchInputChange: (String) -> Unit,
+    nameFieldPrefix: String,
+    onNameFieldPrefixChange: (String) -> Unit,
+    detectedPersonName: String = "",
+    detectedFieldPrefix: String = ""
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = "留空代表不限人员；添加名字后，只有当短信里出现这些认可姓名之一时才自动回复（可在这一条规则里一次加很多人）。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        if (detectedPersonName.isNotBlank() && detectedPersonName !in approvedNames) {
+            SuggestionChip(
+                onClick = {
+                    onNamesChange(RuleEngine.parseBatchNames(detectedPersonName, approvedNames))
+                },
+                label = { Text("+ 把本条短信里的「$detectedPersonName」加入认可名单") }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = pendingBatchInput,
+                onValueChange = onPendingBatchInputChange,
+                label = { Text("输入或粘贴多个姓名（空格/逗号/顿号/换行隔开）") },
+                placeholder = { Text("例如：张三 李四 王五 赵六") },
+                minLines = 1,
+                maxLines = 4,
+                modifier = Modifier.weight(1f)
+            )
+            FilledTonalButton(
+                onClick = {
+                    if (pendingBatchInput.isNotBlank()) {
+                        onNamesChange(RuleEngine.parseBatchNames(pendingBatchInput, approvedNames))
+                        onPendingBatchInputChange("")
+                    }
+                }
+            ) {
+                Text("添加")
+            }
+        }
+
+        if (approvedNames.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "已认可名单（共 ${approvedNames.size} 人，点名字可移除）：",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold
+                )
+                TextButton(
+                    onClick = { onNamesChange(emptyList()) },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                ) {
+                    Text("清空名单")
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                approvedNames.forEach { person ->
+                    InputChip(
+                        selected = true,
+                        onClick = { onNamesChange(approvedNames - person) },
+                        label = { Text("$person ×") }
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = nameFieldPrefix,
+                onValueChange = onNameFieldPrefixChange,
+                label = { Text("姓名所在的固定字段名（选填，不填则任意位置出现都认）") },
+                placeholder = { Text("例如：申请人、发起人、提交人（留空最稳妥）") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            val fieldSuggestions = buildList {
+                add("" to "不限位置（推荐）")
+                if (detectedFieldPrefix.isNotBlank()) {
+                    add(detectedFieldPrefix to "填“$detectedFieldPrefix”")
+                }
+                for (preset in listOf("申请人", "发起人", "提交人", "姓名")) {
+                    if (preset != detectedFieldPrefix) {
+                        add(preset to "填“$preset”")
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                fieldSuggestions.forEach { (valText, labelText) ->
+                    FilterChip(
+                        selected = nameFieldPrefix.trim() == valText,
+                        onClick = { onNameFieldPrefixChange(valText) },
+                        label = { Text(labelText) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickManageNamesDialog(
+    rule: KeywordRule,
+    onDismiss: () -> Unit,
+    onSaveRoster: (approvedNames: List<String>, nameFieldPrefix: String) -> Unit
+) {
+    var names by remember(rule) { mutableStateOf(rule.approvedNames) }
+    var pendingInput by remember { mutableStateOf("") }
+    var fieldPrefix by remember(rule) { mutableStateOf(rule.nameFieldPrefix) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("管理「${rule.name}」认可姓名名单") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ApprovedNamesEditorSection(
+                    approvedNames = names,
+                    onNamesChange = { names = it },
+                    pendingBatchInput = pendingInput,
+                    onPendingBatchInputChange = { pendingInput = it },
+                    nameFieldPrefix = fieldPrefix,
+                    onNameFieldPrefixChange = { fieldPrefix = it }
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val finalNames = if (pendingInput.isNotBlank()) {
+                    RuleEngine.parseBatchNames(pendingInput, names)
+                } else {
+                    names
+                }
+                onSaveRoster(finalNames, fieldPrefix.trim())
+            }) {
+                Text("保存名单")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -304,18 +516,36 @@ private fun SmartTeachDialog(
     var selectedSender by remember { mutableStateOf("") }
     var sampleSms by remember { mutableStateOf("") }
     var userReply by remember { mutableStateOf("") }
+    var approvedNames by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingNamesInput by remember { mutableStateOf("") }
+    var nameFieldPrefix by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     val draft = remember(sampleSms, userReply) {
         SmartRuleLearner.learn(sampleSms = sampleSms, userReplyInput = userReply)
     }
 
+    val effectiveApprovedNames = remember(approvedNames, pendingNamesInput) {
+        if (pendingNamesInput.isNotBlank()) {
+            RuleEngine.parseBatchNames(pendingNamesInput, approvedNames)
+        } else {
+            approvedNames
+        }
+    }
+
     var chosenKeywords by remember(draft.defaultKeywords) {
         mutableStateOf(draft.defaultKeywords)
     }
 
+    val sanitizedChosenKeywords = remember(chosenKeywords, effectiveApprovedNames, draft.defaultKeywords) {
+        val stripped = SmartRuleLearner.stripNamesFromKeywords(chosenKeywords, effectiveApprovedNames)
+        if (stripped.isNotEmpty()) stripped
+        else SmartRuleLearner.stripNamesFromKeywords(draft.candidateKeywords, effectiveApprovedNames).take(2)
+            .ifEmpty { chosenKeywords }
+    }
+
     fun buildFinalRule(): KeywordRule? {
-        val activeKws = chosenKeywords.filter { it.isNotBlank() }.ifEmpty { draft.defaultKeywords }
+        val activeKws = sanitizedChosenKeywords.filter { it.isNotBlank() }.ifEmpty { draft.defaultKeywords }
         return when {
             sampleSms.isBlank() -> {
                 errorMsg = "请先在第一步点选或粘贴一条收到的短信"
@@ -340,7 +570,9 @@ private fun SmartTeachDialog(
                     matchMode = mode,
                     caseSensitive = false,
                     replyTemplate = draft.learnedTemplate,
-                    cooldownMinutes = if (draft.hasDynamicExtraction) 0 else 5,
+                    approvedNames = effectiveApprovedNames,
+                    nameFieldPrefix = if (effectiveApprovedNames.isEmpty()) "" else nameFieldPrefix.trim(),
+                    cooldownMinutes = if (draft.hasDynamicExtraction || effectiveApprovedNames.isNotEmpty()) 0 else 5,
                     delaySeconds = 1
                 )
             }
@@ -482,7 +714,7 @@ private fun SmartTeachDialog(
                             }
                         } else {
                             Text(
-                                text = "暂未读到手机收件箱短信（若系统拦截了通知类短信读取，可直接复制短信粘贴在下方，或点右上“刷新收件箱”授权）：",
+                                text = "暂未读到手机收件箱短信（可直接复制短信粘贴在下方，或点右上“刷新收件箱”授权）：",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -502,7 +734,7 @@ private fun SmartTeachDialog(
                                 )
                             },
                             placeholder = {
-                                Text("例如：【业务办理】您的校验码为 839204，请于10分钟内回复 同意839204 完成办理。")
+                                Text("例如：【工单审批】申请人：张三 提交了申请，确认码 839204，请回复 同意839204。")
                             },
                             minLines = 2,
                             maxLines = 5,
@@ -513,10 +745,11 @@ private fun SmartTeachDialog(
                             SuggestionChip(
                                 onClick = {
                                     selectedSender = ""
-                                    sampleSms = "【业务办理】您正在办理套餐确认，随机码 839204，请于10分钟内回复 同意839204 完成办理。"
+                                    sampleSms = "【工单审批】申请人：张三 发起了用车申请，随机码 839204，请于10分钟内回复 同意839204 完成审批。"
                                     userReply = "同意 839204"
+                                    approvedNames = listOf("张三", "李四", "王五")
                                 },
-                                label = { Text("点此填入一条例子体验一下") }
+                                label = { Text("点此填入“多人姓名审批+6位数字”示例体验") }
                             )
                         }
                     }
@@ -534,7 +767,7 @@ private fun SmartTeachDialog(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "直接写你本来想回给它的话就行！\n• 可以照抄本条里的真数字：例如 同意 839204 或 接单GD2098\n• 也可以直接写大白话样式：例如 同意 6 位数字 或 确认 单号",
+                            text = "• 可照抄本条里的真数字：例如 同意 839204 或 接单GD2098\n• 也可直接写大白话样式：例如 同意 6 位数字 或 确认 单号",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -550,6 +783,30 @@ private fun SmartTeachDialog(
                             minLines = 2,
                             maxLines = 4,
                             modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                // 第三步（选填）：认可人员姓名名单（同一规则批量加多人）
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "第三步（选填）：只对认可姓名的人回复",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        ApprovedNamesEditorSection(
+                            approvedNames = approvedNames,
+                            onNamesChange = { approvedNames = it },
+                            pendingBatchInput = pendingNamesInput,
+                            onPendingBatchInputChange = { pendingNamesInput = it },
+                            nameFieldPrefix = nameFieldPrefix,
+                            onNameFieldPrefixChange = { nameFieldPrefix = it },
+                            detectedPersonName = draft.detectedPersonName,
+                            detectedFieldPrefix = draft.detectedNameFieldPrefix
                         )
                     }
                 }
@@ -572,32 +829,37 @@ private fun SmartTeachDialog(
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
 
-                            // 1. 识别特征词（可点按微调）
+                            val visibleCandidates = remember(draft.candidateKeywords, effectiveApprovedNames) {
+                                SmartRuleLearner.stripNamesFromKeywords(draft.candidateKeywords, effectiveApprovedNames)
+                                    .ifEmpty { draft.candidateKeywords }
+                            }
+
                             Text(
-                                text = if (chosenKeywords.size >= 2) {
-                                    "1. 以后收到同时带有以下特征词的短信时自动回（可点选增减）："
+                                text = if (sanitizedChosenKeywords.size >= 2) {
+                                    "1. 短信类型特征（同时包含以下词时识别为此类短信，可点选增减）："
                                 } else {
-                                    "1. 以后收到带有以下特征词的短信时自动回（可点选增减）："
+                                    "1. 短信类型特征（包含以下词时识别为此类短信，可点选增减）："
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
-                            if (draft.candidateKeywords.isNotEmpty()) {
+                            if (visibleCandidates.isNotEmpty()) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    draft.candidateKeywords.forEach { kw ->
-                                        val isPicked = kw in chosenKeywords
+                                    visibleCandidates.forEach { kw ->
+                                        val isPicked = kw in sanitizedChosenKeywords
                                         FilterChip(
                                             selected = isPicked,
                                             onClick = {
                                                 chosenKeywords = if (isPicked) {
-                                                    if (chosenKeywords.size > 1) chosenKeywords - kw else chosenKeywords
+                                                    if (sanitizedChosenKeywords.size > 1) sanitizedChosenKeywords - kw
+                                                    else sanitizedChosenKeywords
                                                 } else {
-                                                    chosenKeywords + kw
+                                                    sanitizedChosenKeywords + kw
                                                 }
                                             },
                                             label = { Text(if (isPicked) "✓ $kw" else "+ $kw") }
@@ -606,25 +868,37 @@ private fun SmartTeachDialog(
                                 }
                             }
 
-                            // 2. 提取规律说明
+                            val rosterSummary = if (effectiveApprovedNames.isEmpty()) {
+                                "不限人员（任何人的此类短信都会回复）"
+                            } else {
+                                val previewNames = effectiveApprovedNames.take(5).joinToString("、")
+                                val more = if (effectiveApprovedNames.size > 5) " 等 ${effectiveApprovedNames.size} 人" else "（共 ${effectiveApprovedNames.size} 人）"
+                                val prefixHint = if (nameFieldPrefix.isNotBlank()) "，且位于“${nameFieldPrefix.trim()}”字段后" else ""
+                                "仅当短信内出现认可姓名：$previewNames$more$prefixHint 时才回复；其他人发来一律不回"
+                            }
+                            Text(
+                                text = "2. 人员范围：$rosterSummary",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+
                             val extractDesc = if (draft.hasDynamicExtraction) {
                                 draft.extractions.joinToString("；") { item ->
                                     if (item.sampleValue.isNotBlank()) {
                                         "自动抓取短信里的「${item.humanLabel}」（本条抓出：${item.sampleValue}）"
                                     } else {
-                                        "自动抓取短信里的「${item.humanLabel}」（注意：本条短信中暂未找到对应内容）"
+                                        "自动抓取短信里的「${item.humanLabel}」（本条短信中暂未找到对应内容）"
                                     }
                                 }
                             } else {
                                 "按固定文字直接回复（无需抓取变动数字）"
                             }
                             Text(
-                                text = "2. 提取动作：$extractDesc",
+                                text = "3. 回复提取：$extractDesc",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
 
-                            // 3. 实际发出的回复预览
                             Surface(
                                 color = MaterialTheme.colorScheme.surface,
                                 shape = MaterialTheme.shapes.medium,
@@ -705,6 +979,7 @@ private fun formatRecentTime(epochMs: Long): String {
 private fun RuleCard(
     rule: KeywordRule,
     onToggle: (Boolean) -> Unit,
+    onManageRoster: () -> Unit,
     onClick: () -> Unit
 ) {
     val (triggerPrefix, joiner) = when (rule.matchMode) {
@@ -772,17 +1047,54 @@ private fun RuleCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            if (rule.approvedNames.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                val namesPreview = rule.approvedNames.take(6).joinToString("、")
+                val moreSuffix = if (rule.approvedNames.size > 6) " 等 ${rule.approvedNames.size} 人" else "（共 ${rule.approvedNames.size} 人）"
+                val prefixLabel = if (rule.nameFieldPrefix.isNotBlank()) "[${rule.nameFieldPrefix}] " else ""
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "仅限认可姓名：$prefixLabel$namesPreview$moreSuffix",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = "自动回复：${RuleEngine.humanizeTemplate(rule.replyTemplate)}",
                 style = MaterialTheme.typography.bodyMedium
             )
             Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "$cooldownDesc · $delayDesc",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "$cooldownDesc · $delayDesc",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = onManageRoster,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        text = if (rule.approvedNames.isEmpty()) "+ 添加认可姓名"
+                        else "管理名单(${rule.approvedNames.size})",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
         }
     }
 }
@@ -795,6 +1107,12 @@ private data class QuickTemplatePreset(
 )
 
 private val QUICK_PRESETS = listOf(
+    QuickTemplatePreset(
+        title = "同意+6位数字",
+        suggestedName = "同意6位确认码",
+        suggestedKeywords = "确认, 回复",
+        replyText = "同意 【提取:6位数字】"
+    ),
     QuickTemplatePreset(
         title = "快递放代收点",
         suggestedName = "快递放代收点",
@@ -818,12 +1136,6 @@ private val QUICK_PRESETS = listOf(
         suggestedName = "金额核对回执",
         suggestedKeywords = "付款, 转账, 金额, 账单",
         replyText = "已收到金额【短信里的金额】元的相关信息（【当前时间】），稍后为您确认。"
-    ),
-    QuickTemplatePreset(
-        title = "同意+6位数字",
-        suggestedName = "同意6位确认码",
-        suggestedKeywords = "确认, 回复",
-        replyText = "同意 【提取:6位数字】"
     )
 )
 
@@ -837,6 +1149,7 @@ private val SMART_EXTRACTION_CHIPS = listOf(
 )
 
 private val BASIC_INFO_CHIPS = listOf(
+    "+ 认可的姓名" to "【认可的姓名】",
     "+ 命中的词" to "【触发词】",
     "+ 当前时间" to "【当前时间】",
     "+ 今天日期" to "【今天日期】",
@@ -869,10 +1182,13 @@ private fun RuleEditorDialog(
         mutableStateOf(initialRule?.keywords?.joinToString("，") ?: "")
     }
     var matchMode by remember { mutableStateOf(initialRule?.matchMode ?: MatchMode.CONTAINS) }
+    var approvedNames by remember { mutableStateOf(initialRule?.approvedNames ?: emptyList()) }
+    var pendingNamesInput by remember { mutableStateOf("") }
+    var nameFieldPrefix by remember { mutableStateOf(initialRule?.nameFieldPrefix ?: "") }
     var replyField by remember {
         mutableStateOf(TextFieldValue(text = initialReply, selection = TextRange(initialReply.length)))
     }
-    var cooldownText by remember { mutableStateOf((initialRule?.cooldownMinutes ?: 10).toString()) }
+    var cooldownText by remember { mutableStateOf((initialRule?.cooldownMinutes ?: 0).toString()) }
     var delayText by remember { mutableStateOf((initialRule?.delaySeconds ?: 1).toString()) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var showCustomExtractor by remember { mutableStateOf(false) }
@@ -883,24 +1199,37 @@ private fun RuleEditorDialog(
             .filter { it.isNotEmpty() }
     }
 
-    var sampleSms by remember {
-        val firstKw = initialRule?.keywords?.firstOrNull() ?: "订单"
-        mutableStateOf("您好，$firstKw SF882910 金额198.5元，取件码3-2-1058，随机码839204（工号9527）")
+    val effectiveApprovedNames = remember(approvedNames, pendingNamesInput) {
+        if (pendingNamesInput.isNotBlank()) {
+            RuleEngine.parseBatchNames(pendingNamesInput, approvedNames)
+        } else {
+            approvedNames
+        }
     }
 
-    val livePreview = remember(replyField.text, sampleSms, parsedKeywords) {
+    var sampleSms by remember {
+        val firstKw = initialRule?.keywords?.firstOrNull() ?: "工单审批"
+        val firstPerson = initialRule?.approvedNames?.firstOrNull() ?: "张三"
+        mutableStateOf("【$firstKw】申请人：$firstPerson 提交了单号SF882910，金额198.5元，随机码839204")
+    }
+
+    val livePreview = remember(replyField.text, sampleSms, parsedKeywords, effectiveApprovedNames) {
         if (replyField.text.isBlank()) ""
         else RuleEngine.previewReply(
             template = replyField.text,
             sampleBody = sampleSms,
-            matchedKeyword = parsedKeywords.firstOrNull() ?: "快递"
+            matchedKeyword = parsedKeywords.firstOrNull() ?: "快递",
+            matchedPerson = effectiveApprovedNames.firstOrNull { sampleSms.contains(it) }
+                ?: effectiveApprovedNames.firstOrNull()
         )
     }
 
     fun trySave() {
+        val finalKws = SmartRuleLearner.stripNamesFromKeywords(parsedKeywords, effectiveApprovedNames)
+            .ifEmpty { parsedKeywords }
         when {
-            name.isBlank() -> errorMsg = "请先给这条规则起个名字（例如：快递回复）"
-            parsedKeywords.isEmpty() -> errorMsg = "请填写至少一个触发词（例如：快递）"
+            name.isBlank() -> errorMsg = "请先给这条规则起个名字（例如：工单审批自动回）"
+            finalKws.isEmpty() -> errorMsg = "请填写至少一个触发词"
             replyField.text.isBlank() -> errorMsg = "请填写要回复给对方的短信内容"
             else -> {
                 val base = initialRule ?: KeywordRule(
@@ -917,9 +1246,11 @@ private fun RuleEditorDialog(
                     base.copy(
                         name = name.trim(),
                         enabled = initialRule?.enabled ?: true,
-                        keywords = parsedKeywords,
+                        keywords = finalKws,
                         matchMode = matchMode,
                         replyTemplate = replyField.text,
+                        approvedNames = effectiveApprovedNames,
+                        nameFieldPrefix = if (effectiveApprovedNames.isEmpty()) "" else nameFieldPrefix.trim(),
                         cooldownMinutes = cooldownText.toIntOrNull()?.coerceAtLeast(0) ?: 0,
                         delaySeconds = delayText.toIntOrNull()?.coerceAtLeast(0) ?: 1
                     )
@@ -981,7 +1312,7 @@ private fun RuleEditorDialog(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "1. 收到什么样的短信时自动回复？",
+                            text = "1. 收到什么类型的短信时触发？",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -993,7 +1324,7 @@ private fun RuleEditorDialog(
                                 errorMsg = null
                             },
                             label = { Text("给规则起个名字") },
-                            placeholder = { Text("例如：快递放门卫、业务确认自动回") },
+                            placeholder = { Text("例如：认可人员审批自动回") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -1004,13 +1335,13 @@ private fun RuleEditorDialog(
                                 keywordsText = it
                                 errorMsg = null
                             },
-                            label = { Text("对方短信里提到的词（多个词用逗号隔开）") },
-                            placeholder = { Text("例如：业务办理，随机码") },
+                            label = { Text("短信类型特征词（多个词用逗号隔开）") },
+                            placeholder = { Text("例如：工单审批，回复") },
                             modifier = Modifier.fillMaxWidth()
                         )
 
                         Text(
-                            text = "怎么算命中？",
+                            text = "怎么算命中该类短信？",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1039,10 +1370,31 @@ private fun RuleEditorDialog(
                 ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "2. 只对认可姓名的人回复（选填，可一次加多人）",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        ApprovedNamesEditorSection(
+                            approvedNames = approvedNames,
+                            onNamesChange = { approvedNames = it },
+                            pendingBatchInput = pendingNamesInput,
+                            onPendingBatchInputChange = { pendingNamesInput = it },
+                            nameFieldPrefix = nameFieldPrefix,
+                            onNameFieldPrefixChange = { nameFieldPrefix = it }
+                        )
+                    }
+                }
+
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "2. 要怎么回复对方？",
+                            text = "3. 要怎么回复对方？",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -1082,7 +1434,7 @@ private fun RuleEditorDialog(
                             },
                             label = { Text("回复给对方的短信内容") },
                             placeholder = {
-                                Text("直接写话术；点下面按钮可自动把对方短信里的数字、单号或特定字词填进来")
+                                Text("直接写话术；点下面按钮可自动把对方短信里的数字、单号或认可姓名填进来")
                             },
                             minLines = 3,
                             maxLines = 6,
@@ -1119,7 +1471,7 @@ private fun RuleEditorDialog(
                         }
 
                         Text(
-                            text = "点击插入常用时间或来信信息：",
+                            text = "点击插入认可姓名、时间或来信信息：",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1182,7 +1534,7 @@ private fun RuleEditorDialog(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "3. 发送贴心设置",
+                            text = "4. 发送贴心设置",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -1208,7 +1560,7 @@ private fun RuleEditorDialog(
                             )
                         }
                         Text(
-                            text = "说明：间隔填 0 代表每次收到不同验证码/新通知都回复；填 10 代表 10 分钟内同一人只回 1 次。",
+                            text = "说明：多人发起同类通知建议间隔填 0（不同人连续发起都会立即回复）；填 10 代表 10 分钟内同一发信号码只回 1 次。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1500,7 +1852,9 @@ private fun CustomExtractWizardDialog(
 @Composable
 private fun TestMatchDialog(onDismiss: () -> Unit) {
     var sender by remember { mutableStateOf("10086") }
-    var body by remember { mutableStateOf("【业务办理】您正在办理套餐确认，随机码 194726，请于10分钟内回复 同意194726 完成办理。") }
+    var body by remember {
+        mutableStateOf("【工单审批】申请人：李四 发起了用车申请，随机码 194726，请于10分钟内回复 同意194726 完成审批。")
+    }
     val decision = remember(sender, body) {
         if (body.isBlank()) null
         else RuleEngine.evaluate(sender = sender, body = body, dryRun = true)
@@ -1512,7 +1866,7 @@ private fun TestMatchDialog(onDismiss: () -> Unit) {
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "提示：输入任意新短信（比如换一组不同的 6 位数字），看看已开启的规则会自动回什么。",
+                    text = "提示：您可以把下面短信里的名字换成认可名单里或名单外的人名、换一组数字，测试是否只对认可名单回复。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

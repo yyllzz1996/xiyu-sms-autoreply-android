@@ -36,6 +36,8 @@ data class KeywordRule(
     val matchMode: MatchMode,
     val caseSensitive: Boolean,
     val replyTemplate: String,
+    val approvedNames: List<String> = emptyList(),
+    val nameFieldPrefix: String = "",
     val senderScope: SenderScope = SenderScope.ALL,
     val senderList: List<String> = emptyList(),
     val cooldownMinutes: Int = 10,
@@ -288,6 +290,8 @@ object RuleEngine {
                 put("matchMode", r.matchMode.name)
                 put("caseSensitive", r.caseSensitive)
                 put("replyTemplate", r.replyTemplate)
+                put("approvedNames", JSONArray(r.approvedNames))
+                put("nameFieldPrefix", r.nameFieldPrefix)
                 put("senderScope", r.senderScope.name)
                 put("senderList", JSONArray(r.senderList))
                 put("cooldownMinutes", r.cooldownMinutes)
@@ -309,6 +313,9 @@ object RuleEngine {
             val obj = arr.getJSONObject(i)
             val kwArr = obj.optJSONArray("keywords") ?: JSONArray()
             val keywords = List(kwArr.length()) { kwArr.optString(it) }.filter { it.isNotBlank() }
+            val namesArr = obj.optJSONArray("approvedNames") ?: JSONArray()
+            val approvedNames = List(namesArr.length()) { namesArr.optString(it).trim() }.filter { it.isNotEmpty() }
+            val nameFieldPrefix = obj.optString("nameFieldPrefix", "").trim()
             val senderArr = obj.optJSONArray("senderList") ?: JSONArray()
             val senderList = List(senderArr.length()) { senderArr.optString(it) }.filter { it.isNotBlank() }
 
@@ -330,6 +337,8 @@ object RuleEngine {
                     matchMode = matchMode,
                     caseSensitive = obj.optBoolean("caseSensitive", false),
                     replyTemplate = obj.optString("replyTemplate", ""),
+                    approvedNames = approvedNames,
+                    nameFieldPrefix = nameFieldPrefix,
                     senderScope = senderScope,
                     senderList = senderList,
                     cooldownMinutes = obj.optInt("cooldownMinutes", 10),
@@ -368,12 +377,22 @@ object RuleEngine {
         val currentMinutes = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
         val inQuietHours = quietHoursEnabled && isWithinWindow(currentMinutes, quietHoursStart, quietHoursEnd)
 
+        var blockedByNameRule: String? = null
+
         for (rule in rules.sortedBy { it.priority }) {
             if (!rule.enabled) continue
             if (rule.scheduleEnabled && !isWithinWindow(currentMinutes, rule.scheduleStart, rule.scheduleEnd)) continue
             if (!matchesSender(sender, rule.senderScope, rule.senderList)) continue
 
             val matchedKeyword = matchKeywords(body, rule) ?: continue
+            val (nameAllowed, matchedPerson) = matchesApprovedName(body, rule)
+            if (!nameAllowed) {
+                if (blockedByNameRule == null) {
+                    blockedByNameRule = rule.name
+                }
+                continue
+            }
+
             if (inQuietHours && !rule.overrideQuietHours) {
                 return ReplyDecision(false, rule.name, matchedKeyword, reason = "当前处于免打扰时段")
             }
@@ -392,10 +411,23 @@ object RuleEngine {
                 return ReplyDecision(false, rule.name, matchedKeyword, reason = "防刷屏间隔内不重复回复")
             }
 
-            val rendered = renderTemplate(rule.replyTemplate, sender, matchedKeyword, body, now)
+            val rendered = renderTemplate(
+                template = rule.replyTemplate,
+                sender = sender,
+                keyword = matchedKeyword,
+                body = body,
+                now = now,
+                matchedPerson = matchedPerson
+            )
             if (!dryRun) {
                 cooldownLedger[ledgerKey] = now.time
                 duplicateBodyLedger[dupKey] = now.time
+            }
+
+            val hitReason = if (!matchedPerson.isNullOrBlank()) {
+                "命中规则：${rule.name}（已识别认可姓名：$matchedPerson）"
+            } else {
+                "命中规则：${rule.name}"
             }
 
             return ReplyDecision(
@@ -404,7 +436,15 @@ object RuleEngine {
                 matchedKeyword = matchedKeyword,
                 replyText = rendered,
                 delaySeconds = rule.delaySeconds,
-                reason = "命中规则：${rule.name}"
+                reason = hitReason
+            )
+        }
+
+        if (blockedByNameRule != null) {
+            return ReplyDecision(
+                shouldReply = false,
+                ruleName = blockedByNameRule,
+                reason = "已拦截：短信类型匹配「$blockedByNameRule」，但短信内未出现认可名单中的姓名"
             )
         }
 
@@ -416,9 +456,10 @@ object RuleEngine {
         sampleBody: String,
         sampleSender: String = "13800138000",
         matchedKeyword: String = "关键词",
+        matchedPerson: String? = null,
         now: Date = Date()
     ): String {
-        return renderTemplate(template, sampleSender, matchedKeyword, sampleBody, now)
+        return renderTemplate(template, sampleSender, matchedKeyword, sampleBody, now, matchedPerson)
     }
 
     fun buildPositionalExtractTag(
@@ -459,6 +500,73 @@ object RuleEngine {
     private fun wrapTagWithFallback(core: String, fallback: String): String {
         val cleanFallback = fallback.trim().replace("【", "").replace("】", "")
         return if (cleanFallback.isNotEmpty()) "【$core|默认:$cleanFallback】" else "【$core】"
+    }
+
+    fun updateApprovedNames(
+        context: Context,
+        ruleId: String,
+        approvedNames: List<String>,
+        nameFieldPrefix: String? = null
+    ) {
+        ensureInitialized(context)
+        val cleanedNames = approvedNames.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        synchronized(rulesLock) {
+            val idx = mutableRules.indexOfFirst { it.id == ruleId }
+            if (idx >= 0) {
+                val old = mutableRules[idx]
+                mutableRules[idx] = old.copy(
+                    approvedNames = cleanedNames,
+                    nameFieldPrefix = nameFieldPrefix?.trim() ?: old.nameFieldPrefix
+                )
+                persistRulesLocked(context)
+            }
+        }
+    }
+
+    fun parseBatchNames(rawInput: String, existing: List<String> = emptyList()): List<String> {
+        val merged = LinkedHashSet<String>()
+        existing.map { it.trim() }.filter { it.isNotEmpty() }.forEach(merged::add)
+        rawInput
+            .split(Regex("[\\s,，、;；/|\\n\\r\\t]+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .forEach(merged::add)
+        return merged.toList()
+    }
+
+    private fun matchesApprovedName(body: String, rule: KeywordRule): Pair<Boolean, String?> {
+        val validNames = rule.approvedNames
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .sortedByDescending { it.length }
+        if (validNames.isEmpty()) return true to null
+
+        val ignoreCase = !rule.caseSensitive
+        val prefix = rule.nameFieldPrefix.trim()
+
+        if (prefix.isEmpty()) {
+            val hit = validNames.firstOrNull { person -> body.contains(person, ignoreCase = ignoreCase) }
+            return (hit != null) to hit
+        }
+
+        var searchFrom = 0
+        while (searchFrom < body.length) {
+            val idx = findNormalized(body, prefix, searchFrom)
+            if (idx < 0) break
+            val afterIdx = idx + prefix.length
+            val afterRaw = body.substring(afterIdx)
+            val cleanedAfter = afterRaw.replaceFirst(NAME_FIELD_CONNECTOR_REGEX, "")
+            val stopIdx = cleanedAfter.indexOfFirst { it in CLAUSE_STOP_CHARS || it == '】' || it == ']' || it == '）' || it == ')' }
+            val fieldSlice = if (stopIdx >= 0) cleanedAfter.substring(0, stopIdx) else cleanedAfter.take(24)
+
+            val hit = validNames.firstOrNull { person ->
+                cleanedAfter.startsWith(person, ignoreCase = ignoreCase) ||
+                    fieldSlice.contains(person, ignoreCase = ignoreCase)
+            }
+            if (hit != null) return true to hit
+            searchFrom = afterIdx
+        }
+        return false to null
     }
 
     private fun matchesSender(sender: String, scope: SenderScope, list: List<String>): Boolean {
@@ -512,7 +620,8 @@ object RuleEngine {
         sender: String,
         keyword: String,
         body: String,
-        now: Date
+        now: Date,
+        matchedPerson: String? = null
     ): String {
         val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault()).format(now)
         val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(now)
@@ -535,7 +644,8 @@ object RuleEngine {
                 keyword = keyword,
                 body = body,
                 timeFmt = timeFmt,
-                dateFmt = dateFmt
+                dateFmt = dateFmt,
+                matchedPerson = matchedPerson
             ) ?: match.value
         }
     }
@@ -549,7 +659,8 @@ object RuleEngine {
         keyword: String,
         body: String,
         timeFmt: String,
-        dateFmt: String
+        dateFmt: String,
+        matchedPerson: String? = null
     ): String? {
         val fallbackSplitIdx = rawInner.lastIndexOf("|默认:")
         val expr = if (fallbackSplitIdx >= 0) rawInner.substring(0, fallbackSplitIdx).trim() else rawInner.trim()
@@ -557,6 +668,7 @@ object RuleEngine {
 
         return when (expr) {
             "触发词", "命中的词" -> keyword
+            "认可的姓名", "匹配到的姓名", "发起人姓名" -> matchedPerson ?: fallback
             "对方号码", "发信号码" -> sender
             "原短信全文", "原短信内容" -> body
             "当前时间" -> timeFmt
@@ -776,6 +888,7 @@ object RuleEngine {
     private val FIXED_LEN_SPEC_REGEX = Regex("^(\\d+)位(数字|纯数字|字母数字|字母\\+数字|纯字母|字母)$")
     private val WHOLE_TYPE_SPEC_REGEX = Regex("^短信里的(内容|数值|字母数字|中文|纯字母)$")
     private val LEADING_CONNECTOR_REGEX = Regex("^[：:\\s是为#]+")
+    private val NAME_FIELD_CONNECTOR_REGEX = Regex("^[：:\\s是为【\\[（(#]+")
 
     private val CLAUSE_STOP_CHARS = charArrayOf('，', ',', '。', '！', '!', '？', '?', '\n', '\r', '；', ';', '）', ')', '】', ']')
 

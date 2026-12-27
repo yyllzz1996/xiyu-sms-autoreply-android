@@ -13,7 +13,9 @@ data class LearnedRuleDraft(
     val matchMode: MatchMode,
     val learnedTemplate: String,
     val extractions: List<LearnedExtractionItem>,
-    val renderedPreview: String
+    val renderedPreview: String,
+    val detectedNameFieldPrefix: String = "",
+    val detectedPersonName: String = ""
 ) {
     val hasDynamicExtraction: Boolean get() = extractions.isNotEmpty()
 }
@@ -52,6 +54,10 @@ object SmartRuleLearner {
 
     private val CONCRETE_TOKEN_REGEX = Regex("[A-Za-z0-9]+(?:[.\\-_][A-Za-z0-9]+)*")
     private val EXISTING_TAG_REGEX = Regex("【[^【】]+】")
+    private val PERSON_FIELD_REGEX = Regex(
+        "(申请人|发起人|提交人|报修人|预订人|预约人|联系人|经办人|负责人|操作人|派单人|客户姓名|员工姓名|姓名)[是为：:\\s【\\[（(]*([\\u4e00-\\u9fa5]{2,4})"
+    )
+    private val NON_PERSON_WORDS = setOf("您好", "你好", "本人", "客户", "用户", "信息", "通知", "申请", "详情")
 
     fun learn(sampleSms: String, userReplyInput: String): LearnedRuleDraft {
         val sms = sampleSms.trim()
@@ -68,8 +74,16 @@ object SmartRuleLearner {
             workingTemplate = applyConcreteTokenMatching(sms, workingTemplate, extractions, usedSampleTokens)
         }
 
-        // 第三步：自动从原短信提炼识别同类短信的特征词（过滤变动数字与客套话）
-        val (defaultKws, candidateKws, suggestedName) = inferTriggerKeywordsAndName(sms, usedSampleTokens)
+        // 第三步：检测短信中是否带有固定人员字段（如“申请人：张三”、“发起人：李四”）
+        val (detectedField, detectedPerson) = detectPersonField(sms)
+
+        // 第四步：自动从原短信提炼识别同类短信的特征词（过滤变动数字与客套话）
+        val tokensToExclude = if (detectedPerson.isNotEmpty()) {
+            usedSampleTokens + detectedPerson
+        } else {
+            usedSampleTokens
+        }
+        val (defaultKws, candidateKws, suggestedName) = inferTriggerKeywordsAndName(sms, tokensToExclude)
 
         val matchMode = if (defaultKws.size >= 2) MatchMode.CONTAINS_ALL else MatchMode.CONTAINS
         val preview = if (workingTemplate.isBlank()) {
@@ -78,7 +92,8 @@ object SmartRuleLearner {
             RuleEngine.previewReply(
                 template = workingTemplate,
                 sampleBody = sms,
-                matchedKeyword = defaultKws.firstOrNull() ?: "关键词"
+                matchedKeyword = defaultKws.firstOrNull() ?: "关键词",
+                matchedPerson = detectedPerson.ifEmpty { null }
             )
         }
 
@@ -89,8 +104,44 @@ object SmartRuleLearner {
             matchMode = matchMode,
             learnedTemplate = workingTemplate,
             extractions = extractions,
-            renderedPreview = preview
+            renderedPreview = preview,
+            detectedNameFieldPrefix = detectedField,
+            detectedPersonName = detectedPerson
         )
+    }
+
+    /**
+     * 当用户配置了“认可姓名名单”后，自动将名单中的人名从通用短信特征词里剔除，
+     * 防止用张三短信示范生成的规则把“张三”锁死在特征词里导致李四的短信无法命中。
+     */
+    fun stripNamesFromKeywords(keywords: List<String>, approvedNames: List<String>): List<String> {
+        val cleanNames = approvedNames.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleanNames.isEmpty()) return keywords
+        val result = LinkedHashSet<String>()
+        for (kw in keywords) {
+            var modified = kw
+            for (person in cleanNames) {
+                if (modified.equals(person, ignoreCase = true)) {
+                    modified = ""
+                    break
+                } else if (modified.contains(person, ignoreCase = true)) {
+                    modified = modified.replace(person, "", ignoreCase = true).trim()
+                }
+            }
+            if (modified.length >= 2) {
+                result.add(modified)
+            }
+        }
+        return result.toList()
+    }
+
+    private fun detectPersonField(sms: String): Pair<String, String> {
+        if (sms.isBlank()) return "" to ""
+        val m = PERSON_FIELD_REGEX.find(sms) ?: return "" to ""
+        val fieldLabel = m.groupValues[1].trim()
+        val person = m.groupValues[2].trim()
+        if (person in NON_PERSON_WORDS) return "" to ""
+        return fieldLabel to person
     }
 
     private fun applyNaturalLanguagePatterns(
