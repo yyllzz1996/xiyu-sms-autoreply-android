@@ -1,0 +1,1090 @@
+package com.xiyu.smsautoreply
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+
+class MainActivity : ComponentActivity() {
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val canRun = grants[Manifest.permission.RECEIVE_SMS] == true &&
+            grants[Manifest.permission.SEND_SMS] == true
+        if (canRun) {
+            startForegroundKeepAlive()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        RuleEngine.ensureInitialized(this)
+        requestSmsPermissions()
+
+        setContent {
+            MaterialTheme {
+                AutoReplyHomeScreen()
+            }
+        }
+    }
+
+    private fun requestSmsPermissions() {
+        val required = mutableListOf(
+            Manifest.permission.RECEIVE_SMS,
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.READ_CONTACTS
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            required += Manifest.permission.POST_NOTIFICATIONS
+        }
+        permissionLauncher.launch(required.toTypedArray())
+    }
+
+    private fun startForegroundKeepAlive() {
+        val intent = Intent(this, AutoReplyForegroundService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AutoReplyHomeScreen() {
+    val context = LocalContext.current
+    var masterEnabled by remember { mutableStateOf(RuleEngine.masterEnabled) }
+    var rules by remember { mutableStateOf(RuleEngine.getRules()) }
+    var editingRule by remember { mutableStateOf<KeywordRule?>(null) }
+    var showEditor by remember { mutableStateOf(false) }
+    var showTester by remember { mutableStateOf(false) }
+
+    fun refreshRules() {
+        rules = RuleEngine.getRules()
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("息语短信助手") },
+                actions = {
+                    TextButton(onClick = { showTester = true }) {
+                        Text("试一试")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            editingRule = null
+                            showEditor = true
+                        },
+                        modifier = Modifier.padding(end = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("+ 新建回复")
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("自动回复总开关", style = MaterialTheme.typography.titleMedium)
+                        val activeCount = rules.count { it.enabled }
+                        Text(
+                            text = "已开启 $activeCount / ${rules.size} 条回复规则（点卡片即可修改内容）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = masterEnabled,
+                        onCheckedChange = {
+                            masterEnabled = it
+                            RuleEngine.setMasterEnabled(context, it)
+                        }
+                    )
+                }
+            }
+
+            if (rules.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("还没有自动回复规则，点击右上角「+ 新建回复」开始设置")
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(rules, key = { it.id }) { rule ->
+                        RuleCard(
+                            rule = rule,
+                            onToggle = { enabled ->
+                                RuleEngine.toggleRule(context, rule.id, enabled)
+                                refreshRules()
+                            },
+                            onClick = {
+                                editingRule = rule
+                                showEditor = true
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showEditor) {
+        RuleEditorDialog(
+            initialRule = editingRule,
+            onDismiss = { showEditor = false },
+            onSave = { saved ->
+                RuleEngine.saveRule(context, saved)
+                refreshRules()
+                showEditor = false
+            },
+            onDelete = editingRule?.let { target ->
+                {
+                    RuleEngine.deleteRule(context, target.id)
+                    refreshRules()
+                    showEditor = false
+                }
+            }
+        )
+    }
+
+    if (showTester) {
+        TestMatchDialog(onDismiss = { showTester = false })
+    }
+}
+
+@Composable
+private fun RuleCard(
+    rule: KeywordRule,
+    onToggle: (Boolean) -> Unit,
+    onClick: () -> Unit
+) {
+    val triggerPrefix = when (rule.matchMode) {
+        MatchMode.CONTAINS -> "当短信包含："
+        MatchMode.EXACT -> "当短信完全是："
+        MatchMode.STARTS_WITH -> "当短信开头是："
+        MatchMode.REGEX -> "按高级规则匹配："
+    }
+    val cooldownDesc = if (rule.cooldownMinutes > 0) {
+        "同一号码 ${rule.cooldownMinutes} 分钟内只回一次"
+    } else {
+        "每次收到都回复"
+    }
+    val delayDesc = if (rule.delaySeconds > 0) {
+        "停顿 ${rule.delaySeconds} 秒后发送"
+    } else {
+        "收到立即发送"
+    }
+
+    ElevatedCard(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = rule.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = MaterialTheme.shapes.small
+                    ) {
+                        Text(
+                            text = rule.matchMode.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Switch(
+                    checked = rule.enabled,
+                    onCheckedChange = onToggle
+                )
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "$triggerPrefix${rule.keywords.joinToString(" 或 ")}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "自动回复：${RuleEngine.humanizeTemplate(rule.replyTemplate)}",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "$cooldownDesc · $delayDesc",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+private data class QuickTemplatePreset(
+    val title: String,
+    val suggestedName: String,
+    val suggestedKeywords: String,
+    val replyText: String
+)
+
+private val QUICK_PRESETS = listOf(
+    QuickTemplatePreset(
+        title = "快递放代收点",
+        suggestedName = "快递放代收点",
+        suggestedKeywords = "快递, 包裹, 驿站, 外卖",
+        replyText = "你好，我现在不太方便拿，麻烦帮我把【触发词】放在门卫或快递柜，非常感谢！"
+    ),
+    QuickTemplatePreset(
+        title = "忙线稍后回",
+        suggestedName = "忙线稍后回电",
+        suggestedKeywords = "在哪, 到了吗, 回电话, 有空吗",
+        replyText = "你好，我现在正在忙（【当前时间】），看到您的短信了，稍后给您回过去。"
+    ),
+    QuickTemplatePreset(
+        title = "提取单号回执",
+        suggestedName = "单号自动确认",
+        suggestedKeywords = "订单, 单号, 工单, 运单",
+        replyText = "您好，您发来的单号【短信里的单号】已收到，我核对好进度后第一时间回复您。"
+    ),
+    QuickTemplatePreset(
+        title = "提取金额确认",
+        suggestedName = "金额核对回执",
+        suggestedKeywords = "付款, 转账, 金额, 账单",
+        replyText = "已收到金额【短信里的金额】元的相关信息（【当前时间】），稍后为您确认。"
+    ),
+    QuickTemplatePreset(
+        title = "提取数字/验证码",
+        suggestedName = "提取数字回复",
+        suggestedKeywords = "验证码, 确认码, 编号",
+        replyText = "已收到编号/验证码【短信里的验证码】，感谢告知！"
+    )
+)
+
+private val SMART_EXTRACTION_CHIPS = listOf(
+    "+ 提取数字/数值" to "【短信里的数字】",
+    "+ 提取验证码" to "【短信里的验证码】",
+    "+ 提取金额" to "【短信里的金额】",
+    "+ 提取单号/编号" to "【短信里的单号】",
+    "+ 提取取件码" to "【短信里的取件码】",
+    "+ 提取手机号" to "【短信里的手机号】"
+)
+
+private val BASIC_INFO_CHIPS = listOf(
+    "+ 命中的词" to "【触发词】",
+    "+ 当前时间" to "【当前时间】",
+    "+ 今天日期" to "【今天日期】",
+    "+ 对方号码" to "【对方号码】",
+    "+ 原短信全文" to "【原短信全文】"
+)
+
+private fun insertTokenAtCursor(current: TextFieldValue, token: String): TextFieldValue {
+    val text = current.text
+    val start = current.selection.min.coerceIn(0, text.length)
+    val end = current.selection.max.coerceIn(0, text.length)
+    val updated = text.substring(0, start) + token + text.substring(end)
+    val newCursor = start + token.length
+    return TextFieldValue(text = updated, selection = TextRange(newCursor))
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RuleEditorDialog(
+    initialRule: KeywordRule?,
+    onDismiss: () -> Unit,
+    onSave: (KeywordRule) -> Unit,
+    onDelete: (() -> Unit)?
+) {
+    val initialReply = remember(initialRule) {
+        RuleEngine.humanizeTemplate(initialRule?.replyTemplate ?: "")
+    }
+    var name by remember { mutableStateOf(initialRule?.name ?: "") }
+    var keywordsText by remember {
+        mutableStateOf(initialRule?.keywords?.joinToString("，") ?: "")
+    }
+    var matchMode by remember { mutableStateOf(initialRule?.matchMode ?: MatchMode.CONTAINS) }
+    var replyField by remember {
+        mutableStateOf(TextFieldValue(text = initialReply, selection = TextRange(initialReply.length)))
+    }
+    var cooldownText by remember { mutableStateOf((initialRule?.cooldownMinutes ?: 10).toString()) }
+    var delayText by remember { mutableStateOf((initialRule?.delaySeconds ?: 1).toString()) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var showCustomExtractor by remember { mutableStateOf(false) }
+
+    val parsedKeywords = remember(keywordsText) {
+        keywordsText.split(',', '，', '\n', '、')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    }
+
+    var sampleSms by remember {
+        val firstKw = initialRule?.keywords?.firstOrNull() ?: "订单"
+        mutableStateOf("您好，$firstKw SF882910 金额198.5元，取件码3-2-1058，验证码6528（工号9527）")
+    }
+
+    val livePreview = remember(replyField.text, sampleSms, parsedKeywords) {
+        if (replyField.text.isBlank()) ""
+        else RuleEngine.previewReply(
+            template = replyField.text,
+            sampleBody = sampleSms,
+            matchedKeyword = parsedKeywords.firstOrNull() ?: "快递"
+        )
+    }
+
+    fun trySave() {
+        when {
+            name.isBlank() -> errorMsg = "请先给这条规则起个名字（例如：快递回复）"
+            parsedKeywords.isEmpty() -> errorMsg = "请填写至少一个触发词（例如：快递）"
+            replyField.text.isBlank() -> errorMsg = "请填写要回复给对方的短信内容"
+            else -> {
+                val base = initialRule ?: KeywordRule(
+                    id = "",
+                    name = "",
+                    enabled = true,
+                    priority = 0,
+                    keywords = emptyList(),
+                    matchMode = matchMode,
+                    caseSensitive = false,
+                    replyTemplate = ""
+                )
+                onSave(
+                    base.copy(
+                        name = name.trim(),
+                        enabled = initialRule?.enabled ?: true,
+                        keywords = parsedKeywords,
+                        matchMode = matchMode,
+                        replyTemplate = replyField.text,
+                        cooldownMinutes = cooldownText.toIntOrNull()?.coerceAtLeast(0) ?: 10,
+                        delaySeconds = delayText.toIntOrNull()?.coerceAtLeast(0) ?: 1
+                    )
+                )
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text(if (initialRule == null) "新建自动回复" else "修改自动回复") },
+                    navigationIcon = {
+                        TextButton(onClick = onDismiss) {
+                            Text("取消")
+                        }
+                    },
+                    actions = {
+                        Button(
+                            onClick = ::trySave,
+                            modifier = Modifier.padding(end = 8.dp)
+                        ) {
+                            Text("保存")
+                        }
+                    }
+                )
+            }
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                if (errorMsg != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = errorMsg!!,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+
+                // 第一部分：触发条件
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "1. 收到什么样的短信时自动回复？",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+
+                        OutlinedTextField(
+                            value = name,
+                            onValueChange = {
+                                name = it
+                                errorMsg = null
+                            },
+                            label = { Text("给规则起个名字") },
+                            placeholder = { Text("例如：快递放门卫、单号自动确认") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = keywordsText,
+                            onValueChange = {
+                                keywordsText = it
+                                errorMsg = null
+                            },
+                            label = { Text("对方短信里提到的词（多个词用逗号隔开）") },
+                            placeholder = { Text("例如：快递，包裹，取件") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Text(
+                            text = "怎么算命中？",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            MatchMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = matchMode == mode,
+                                    onClick = { matchMode = mode },
+                                    label = { Text(mode.label) }
+                                )
+                            }
+                        }
+                        Text(
+                            text = matchMode.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // 第二部分：回复内容与智能提取
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "2. 要怎么回复对方？",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+
+                        Text(
+                            text = "懒得打字？点一下套用常用话术：",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            QUICK_PRESETS.forEach { preset ->
+                                SuggestionChip(
+                                    onClick = {
+                                        if (name.isBlank()) name = preset.suggestedName
+                                        if (keywordsText.isBlank()) keywordsText = preset.suggestedKeywords
+                                        replyField = TextFieldValue(
+                                            text = preset.replyText,
+                                            selection = TextRange(preset.replyText.length)
+                                        )
+                                        errorMsg = null
+                                    },
+                                    label = { Text(preset.title) }
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = replyField,
+                            onValueChange = {
+                                replyField = it
+                                errorMsg = null
+                            },
+                            label = { Text("回复给对方的短信内容") },
+                            placeholder = {
+                                Text("直接像平时发短信一样写话术；点下面按钮可自动把对方短信里的数字、单号或特定字词填进来")
+                            },
+                            minLines = 3,
+                            maxLines = 6,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Text(
+                            text = "点击自动抓取对方短信里的数值或编号（插入到光标处）：",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            SMART_EXTRACTION_CHIPS.forEach { (btnLabel, token) ->
+                                AssistChip(
+                                    onClick = {
+                                        replyField = insertTokenAtCursor(replyField, token)
+                                        errorMsg = null
+                                    },
+                                    label = { Text(btnLabel) }
+                                )
+                            }
+                        }
+
+                        FilledTonalButton(
+                            onClick = { showCustomExtractor = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("精准提取特定位置的数值或文字（按前后字词 / 位数抓取）")
+                        }
+
+                        Text(
+                            text = "点击插入常用时间或来信信息：",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            BASIC_INFO_CHIPS.forEach { (btnLabel, token) ->
+                                AssistChip(
+                                    onClick = {
+                                        replyField = insertTokenAtCursor(replyField, token)
+                                        errorMsg = null
+                                    },
+                                    label = { Text(btnLabel) }
+                                )
+                            }
+                        }
+
+                        // 实时人话效果预览
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "实际回复效果预览（可改下面这句测试来信体验提取效果）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                OutlinedTextField(
+                                    value = sampleSms,
+                                    onValueChange = { sampleSms = it },
+                                    label = { Text("假如对方发来这句短信") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    text = if (livePreview.isBlank()) {
+                                        "对方将收到：（请先在上方填写回复内容）"
+                                    } else {
+                                        "对方将收到：$livePreview"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 第三部分：防打扰与发送节奏
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "3. 发送贴心设置",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = cooldownText,
+                                onValueChange = { cooldownText = it.filter(Char::isDigit) },
+                                label = { Text("防重复回复间隔(分钟)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = delayText,
+                                onValueChange = { delayText = it.filter(Char::isDigit) },
+                                label = { Text("停顿几秒再发(秒)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Text(
+                            text = "说明：间隔填 10 代表同一人 10 分钟内发多条只回 1 次（填 0 则每条都回）；停顿 1~3 秒再发更像真人回复。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (onDelete != null) {
+                    OutlinedButton(
+                        onClick = onDelete,
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("删除这条自动回复规则")
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+
+    if (showCustomExtractor) {
+        CustomExtractWizardDialog(
+            initialSampleSms = sampleSms,
+            onDismiss = { showCustomExtractor = false },
+            onInsertTag = { tag, updatedSample ->
+                sampleSms = updatedSample
+                replyField = insertTokenAtCursor(replyField, tag)
+                errorMsg = null
+                showCustomExtractor = false
+            }
+        )
+    }
+}
+
+private enum class WizardMode(val title: String) {
+    POSITIONAL("按前后字词抓取"),
+    NTH_NUMBER("抓第几个数字"),
+    FIXED_LENGTH("抓固定位数")
+}
+
+@Composable
+private fun CustomExtractWizardDialog(
+    initialSampleSms: String,
+    onDismiss: () -> Unit,
+    onInsertTag: (tag: String, updatedSample: String) -> Unit
+) {
+    var mode by remember { mutableStateOf(WizardMode.POSITIONAL) }
+
+    // 模式 1：按前后字词定位
+    var prefix by remember { mutableStateOf("") }
+    var suffix by remember { mutableStateOf("") }
+    var targetType by remember { mutableStateOf(ExtractTargetType.NUMBER) }
+
+    // 模式 2：第几个数值
+    var nthChoice by remember { mutableStateOf(1) } // 1, 2, 3, 4, -1(最后一个)
+
+    // 模式 3：固定位数
+    var fixedLenText by remember { mutableStateOf("6") }
+    var fixedKind by remember { mutableStateOf("数字") } // 数字 | 字母数字 | 纯字母
+
+    // 公共：提取不到时的默认字词 & 测试短信
+    var fallback by remember { mutableStateOf("") }
+    var testSms by remember { mutableStateOf(initialSampleSms) }
+
+    val generatedTag = remember(mode, prefix, suffix, targetType, nthChoice, fixedLenText, fixedKind, fallback) {
+        when (mode) {
+            WizardMode.POSITIONAL -> RuleEngine.buildPositionalExtractTag(
+                prefix = prefix,
+                suffix = suffix,
+                targetType = targetType,
+                fallback = fallback
+            )
+            WizardMode.NTH_NUMBER -> RuleEngine.buildNthNumberExtractTag(
+                index = if (nthChoice > 0) nthChoice else 1,
+                isLast = nthChoice == -1,
+                fallback = fallback
+            )
+            WizardMode.FIXED_LENGTH -> RuleEngine.buildFixedLengthExtractTag(
+                length = fixedLenText.toIntOrNull()?.coerceIn(1, 32) ?: 6,
+                kindLabel = fixedKind,
+                fallback = fallback
+            )
+        }
+    }
+
+    val extractedPreview = remember(generatedTag, testSms) {
+        RuleEngine.previewReply(template = generatedTag, sampleBody = testSms)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("精准提取短信里的数值或文字") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "不用写复杂代码，选择一种最顺手的方式告诉助手要抓哪段内容：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    WizardMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = mode == m,
+                            onClick = { mode = m },
+                            label = { Text(m.title) }
+                        )
+                    }
+                }
+
+                when (mode) {
+                    WizardMode.POSITIONAL -> {
+                        Text(
+                            text = "举例：短信写“工号9527为您服务”，在下面填“工号”后面、选“数字/数值”，就能自动抓出 9527；填“（”到“）”之间，就能抓出括号里的内容。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = prefix,
+                            onValueChange = { prefix = it },
+                            label = { Text("在哪个词或符号后面？（可留空）") },
+                            placeholder = { Text("例如：工号、单号、房间、（") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf("工号", "编号", "房间", "（", "【", "：").forEach { quick ->
+                                SuggestionChip(
+                                    onClick = { prefix = quick },
+                                    label = { Text("填“$quick”") }
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = suffix,
+                            onValueChange = { suffix = it },
+                            label = { Text("到哪个词或符号前面结束？（可留空）") },
+                            placeholder = { Text("留空则自动读到标点或结尾；也可填 ）、元") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf("）", "】", "元", "，").forEach { quick ->
+                                SuggestionChip(
+                                    onClick = { suffix = quick },
+                                    label = { Text("填“$quick”") }
+                                )
+                            }
+                        }
+
+                        Text("要抓取什么类型的内容？", style = MaterialTheme.typography.labelMedium)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ExtractTargetType.entries.forEach { t ->
+                                FilterChip(
+                                    selected = targetType == t,
+                                    onClick = { targetType = t },
+                                    label = { Text(t.label) }
+                                )
+                            }
+                        }
+                    }
+
+                    WizardMode.NTH_NUMBER -> {
+                        Text(
+                            text = "当对方短信里出现好几个数字时，直接指定抓取第几个数值（自动识别整数与小数）：",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        val options = listOf(
+                            1 to "第 1 个数值",
+                            2 to "第 2 个数值",
+                            3 to "第 3 个数值",
+                            4 to "第 4 个数值",
+                            -1 to "最后一个数值"
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            options.forEach { (idx, label) ->
+                                FilterChip(
+                                    selected = nthChoice == idx,
+                                    onClick = { nthChoice = idx },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+                    }
+
+                    WizardMode.FIXED_LENGTH -> {
+                        Text(
+                            text = "适合固定长度的验证码、房间号或字母数字代码：",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = fixedLenText,
+                            onValueChange = { fixedLenText = it.filter(Char::isDigit).take(2) },
+                            label = { Text("连续多少位？") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("4", "6", "8").forEach { presetLen ->
+                                SuggestionChip(
+                                    onClick = { fixedLenText = presetLen },
+                                    label = { Text("${presetLen}位") }
+                                )
+                            }
+                        }
+                        Text("字符种类：", style = MaterialTheme.typography.labelMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("数字" to "纯数字", "字母数字" to "字母+数字", "纯字母" to "纯英文字母")
+                                .forEach { (kindKey, kindTitle) ->
+                                    FilterChip(
+                                        selected = fixedKind == kindKey,
+                                        onClick = { fixedKind = kindKey },
+                                        label = { Text(kindTitle) }
+                                    )
+                                }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = fallback,
+                    onValueChange = { fallback = it },
+                    label = { Text("如果短信里没找到，用什么词代替？（可留空）") },
+                    placeholder = { Text("留空则不填内容") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = testSms,
+                            onValueChange = { testSms = it },
+                            label = { Text("用这句示例短信当场试一下") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = if (extractedPreview.isBlank()) {
+                                "当前抓取结果：（未在此示例短信中找到匹配项，可调整上方条件）"
+                            } else {
+                                "当前抓取结果：$extractedPreview"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onInsertTag(generatedTag, testSms) }) {
+                Text("插入到回复内容")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
+}
+
+@Composable
+private fun TestMatchDialog(onDismiss: () -> Unit) {
+    var sender by remember { mutableStateOf("13800138000") }
+    var body by remember { mutableStateOf("您好，您的订单SF882910已发出，金额198.5元") }
+    val decision = remember(sender, body) {
+        if (body.isBlank()) null
+        else RuleEngine.evaluate(sender = sender, body = body, dryRun = true)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("模拟收短信试一试") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "提示：请先在首页打开对应规则右侧的开关，再在这里输入短信看自动回复效果。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = sender,
+                    onValueChange = { sender = it },
+                    label = { Text("假如对方号码是") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    label = { Text("假如收到这条短信") },
+                    placeholder = { Text("输入任意短信内容测试自动提取与回复") },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (decision != null) {
+                    Surface(
+                        color = if (decision.shouldReply) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = decision.reason,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (decision.shouldReply && !decision.replyText.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "实际会回复：${decision.replyText}",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        }
+    )
+}
