@@ -10,7 +10,8 @@ import java.util.Locale
 import java.util.UUID
 
 enum class MatchMode(val label: String, val description: String) {
-    CONTAINS("包含任意一词", "短信里出现上面任意一个词就自动回复（最常用）"),
+    CONTAINS("包含任意一词", "短信里出现上面任意一个词就自动回复"),
+    CONTAINS_ALL("同时包含特征词", "短信里同时出现上面所有词时才自动回复（精准识别同类短信）"),
     EXACT("整条完全一致", "对方整条短信与上面的词一字不差时才回复（适合口令确认）"),
     STARTS_WITH("以该词开头", "对方短信开头是上面写的词时才回复"),
     REGEX("高级正则", "使用正则表达式匹配（仅特殊专业场景使用）")
@@ -164,6 +165,8 @@ object RuleEngine {
 
     // 记录 <normalizedSender:ruleId, lastReplyEpochMs> 用于冷却限频
     private val cooldownLedger = mutableMapOf<String, Long>()
+    // 记录 <normalizedSender:bodyHash, lastReplyEpochMs> 防止冷却设为 0 时运营商重复广播导致同条短信连回两次
+    private val duplicateBodyLedger = mutableMapOf<String, Long>()
 
     fun humanizeTemplate(template: String): String {
         return template
@@ -375,16 +378,24 @@ object RuleEngine {
                 return ReplyDecision(false, rule.name, matchedKeyword, reason = "当前处于免打扰时段")
             }
 
-            val ledgerKey = "${normalizePhone(sender)}:${rule.id}"
+            val normSender = normalizePhone(sender)
+            val dupKey = "$normSender:${body.trim().hashCode()}"
+            val lastDupAt = duplicateBodyLedger[dupKey]
+            if (!dryRun && lastDupAt != null && (now.time - lastDupAt) < 30_000L) {
+                return ReplyDecision(false, rule.name, matchedKeyword, reason = "30秒内相同内容短信不重复回复")
+            }
+
+            val ledgerKey = "$normSender:${rule.id}"
             val lastReplyAt = cooldownLedger[ledgerKey]
             val cooldownMs = rule.cooldownMinutes * 60_000L
-            if (!dryRun && lastReplyAt != null && (now.time - lastReplyAt) < cooldownMs) {
+            if (!dryRun && cooldownMs > 0L && lastReplyAt != null && (now.time - lastReplyAt) < cooldownMs) {
                 return ReplyDecision(false, rule.name, matchedKeyword, reason = "防刷屏间隔内不重复回复")
             }
 
             val rendered = renderTemplate(rule.replyTemplate, sender, matchedKeyword, body, now)
             if (!dryRun) {
                 cooldownLedger[ledgerKey] = now.time
+                duplicateBodyLedger[dupKey] = now.time
             }
 
             return ReplyDecision(
@@ -459,6 +470,12 @@ object RuleEngine {
 
     private fun matchKeywords(body: String, rule: KeywordRule): String? {
         val text = body.trim()
+        if (rule.matchMode == MatchMode.CONTAINS_ALL) {
+            val active = rule.keywords.map { it.trim() }.filter { it.isNotEmpty() }
+            if (active.isEmpty()) return null
+            val allMatched = active.all { kw -> text.contains(kw, ignoreCase = !rule.caseSensitive) }
+            return if (allMatched) active.first() else null
+        }
         for (kw in rule.keywords) {
             if (kw.isBlank()) continue
             when (rule.matchMode) {
@@ -468,6 +485,7 @@ object RuleEngine {
                     if (found != null) return found
                 }
                 MatchMode.CONTAINS -> if (text.contains(kw, ignoreCase = !rule.caseSensitive)) return kw
+                MatchMode.CONTAINS_ALL -> Unit
                 MatchMode.EXACT -> if (text.equals(kw, ignoreCase = !rule.caseSensitive)) return kw
                 MatchMode.STARTS_WITH -> if (text.startsWith(kw, ignoreCase = !rule.caseSensitive)) return kw
             }

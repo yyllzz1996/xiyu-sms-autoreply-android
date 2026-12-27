@@ -8,38 +8,42 @@ try {
         $env:JAVA_HOME = $jbr
     }
 
-    Write-Host "[1/3] Running Gradle :app:assembleDebug..."
+    Write-Host "[1/2] Running Gradle :app:assembleDebug..."
     & "$projectRoot\gradlew.bat" :app:assembleDebug
     if ($LASTEXITCODE -ne 0) {
         throw "Gradle build failed with exit code $LASTEXITCODE"
     }
 
-    $srcApk = Join-Path $projectRoot "app\build\outputs\apk\debug\app-debug.apk"
+    $apkDir = Join-Path $projectRoot "app\build\outputs\apk\debug"
+    $srcApk = Join-Path $apkDir "app-debug.apk"
     if (-not (Test-Path $srcApk)) {
         throw "Built APK not found at $srcApk"
     }
 
     $ts = Get-Date -Format "yyMMddHHmmss"
     $apkName = "sms$ts.apk"
+    $stagedApk = Join-Path $apkDir $apkName
+    Copy-Item -Path $srcApk -Destination $stagedApk -Force
 
-    Write-Host "[2/3] Copying $apkName to OneDrive..."
-    $oneDriveDir = "C:\Users\kfyan\OneDrive\other"
-    New-Item -ItemType Directory -Force -Path $oneDriveDir | Out-Null
-    $oneDriveDest = Join-Path $oneDriveDir $apkName
-    Copy-Item -Path $srcApk -Destination $oneDriveDest -Force
-
-    Write-Host "[3/3] Uploading $apkName to Google Drive backup folder..."
-    $gdriveFolderId = "107uFfNyA3Si9GZ-G8yZRfxdcD3dQPUit"
-    if (Get-Command gdrive -ErrorAction SilentlyContinue) {
-        gdrive mutate upload $oneDriveDest --mime-type "application/vnd.android.package-archive" --parent $gdriveFolderId
-        if ($LASTEXITCODE -ne 0) {
-            throw "Google Drive upload failed with exit code $LASTEXITCODE"
+    try {
+        Write-Host "[2/2] Uploading $apkName to Google Drive backup folder..."
+        $gdriveFolderId = "107uFfNyA3Si9GZ-G8yZRfxdcD3dQPUit"
+        $uploaded = $false
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            gdrive mutate upload $stagedApk --mime-type "application/vnd.android.package-archive" --parent $gdriveFolderId
+            if ($LASTEXITCODE -eq 0) {
+                $uploaded = $true
+                break
+            }
+            Write-Warning "Upload attempt $attempt failed, retrying in 3s..."
+            Start-Sleep -Seconds 3
         }
-    } else {
-        Write-Warning "gdrive CLI not found in current shell PATH; skipped Google Drive upload."
+        if (-not $uploaded) {
+            throw "Google Drive upload failed after 3 attempts"
+        }
+    } finally {
+        Remove-Item -Path $stagedApk -Force -ErrorAction SilentlyContinue
     }
-
-    Get-Item $oneDriveDest | Select-Object FullName, Length, LastWriteTime
 } finally {
     Pop-Location
 }

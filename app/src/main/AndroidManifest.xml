@@ -5,8 +5,9 @@
         android:name="android.hardware.telephony"
         android:required="false" />
 
-    <!-- 核心短信接收与发送权限 -->
+    <!-- 核心短信接收、读取收件箱（用于傻瓜式点选真短信示范）与发送权限 -->
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="android.permission.SEND_SMS" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

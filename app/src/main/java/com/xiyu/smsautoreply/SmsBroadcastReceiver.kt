@@ -3,11 +3,9 @@ package com.xiyu.smsautoreply
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Telephony
-import android.telephony.SmsManager
 import android.util.Log
 
 class SmsBroadcastReceiver : BroadcastReceiver() {
@@ -26,8 +24,11 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         for ((sender, segments) in groupedBySender) {
             if (sender.isBlank()) continue
             val fullBody = segments.joinToString(separator = "") { it.messageBody.orEmpty() }
-            val decision = RuleEngine.evaluate(sender = sender, body = fullBody)
 
+            // 缓存最近收到的真短信，方便用户在 App 内直接点选进行“傻瓜式示范教学”
+            SmsHelper.recordIncomingSms(context, sender, fullBody)
+
+            val decision = RuleEngine.evaluate(sender = sender, body = fullBody)
             Log.i(TAG, "收到来自 $sender 的短信，决策：${decision.reason}")
 
             if (decision.shouldReply && !decision.replyText.isNullOrBlank()) {
@@ -35,30 +36,13 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
                 val delayMs = (decision.delaySeconds * 1000L).coerceAtLeast(0L)
                 Handler(Looper.getMainLooper()).postDelayed({
                     try {
-                        sendSmsReply(context, sender, decision.replyText)
+                        SmsHelper.sendSms(context, sender, decision.replyText)
                     } finally {
                         pendingResult.finish()
                     }
                 }, delayMs)
             }
         }
-    }
-
-    private fun sendSmsReply(context: Context, destination: String, text: String) {
-        val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            context.getSystemService(SmsManager::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            SmsManager.getDefault()
-        }
-
-        val parts = smsManager.divideMessage(text)
-        if (parts.size > 1) {
-            smsManager.sendMultipartTextMessage(destination, null, parts, null, null)
-        } else {
-            smsManager.sendTextMessage(destination, null, text, null, null)
-        }
-        Log.i(TAG, "已向 $destination 自动回复：${text.take(24)}...")
     }
 
     companion object {
