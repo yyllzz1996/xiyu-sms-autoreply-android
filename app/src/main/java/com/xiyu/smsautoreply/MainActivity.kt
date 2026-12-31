@@ -2,12 +2,17 @@ package com.xiyu.smsautoreply
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -50,6 +56,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         RuleEngine.ensureInitialized(this)
+        if (hasCoreSmsPermissions()) {
+            startForegroundKeepAlive()
+        }
         requestSmsPermissions()
 
         setContent {
@@ -62,11 +71,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun hasCoreSmsPermissions(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECEIVE_SMS
+        ) == PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.SEND_SMS
+            ) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun requestSmsPermissions() {
         val required = mutableListOf(
             Manifest.permission.RECEIVE_SMS,
             Manifest.permission.READ_SMS,
             Manifest.permission.SEND_SMS,
+            Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.READ_CONTACTS
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -76,12 +97,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startForegroundKeepAlive() {
-        val intent = Intent(this, AutoReplyForegroundService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
+        AutoReplyForegroundService.startKeepAlive(this)
     }
 }
 
@@ -99,6 +115,9 @@ fun AutoReplyHomeScreen(
     var showSmartTeach by remember { mutableStateOf(false) }
     var showEditor by remember { mutableStateOf(false) }
     var showTester by remember { mutableStateOf(false) }
+    var showKeepAlive by remember { mutableStateOf(false) }
+    var showLogs by remember { mutableStateOf(false) }
+    var showUpdate by remember { mutableStateOf(false) }
 
     fun refreshRules() {
         rules = RuleEngine.getRules()
@@ -191,6 +210,34 @@ fun AutoReplyHomeScreen(
                 }
             }
 
+            // 快捷工具栏：保活体检 / 运行日志 / 手动检查更新
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = { showKeepAlive = true },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                ) {
+                    Text("保活体检", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                }
+                FilledTonalButton(
+                    onClick = { showLogs = true },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                ) {
+                    Text("运行日志", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                }
+                FilledTonalButton(
+                    onClick = { showUpdate = true },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                ) {
+                    Text("检查更新", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
             if (rules.isEmpty()) {
                 Box(
                     modifier = Modifier
@@ -231,14 +278,14 @@ fun AutoReplyHomeScreen(
             permissionTick = permissionTick,
             onRequestPermissions = onRequestPermissions,
             onDismiss = { showSmartTeach = false },
-            onSaveLearnedRule = { newRule, replyNowSender, replyNowText ->
+            onSaveLearnedRule = { newRule, replyNowSender, replyNowText, replyNowSubId ->
                 RuleEngine.saveRule(context, newRule)
                 if (!RuleEngine.masterEnabled) {
                     RuleEngine.setMasterEnabled(context, true)
                 }
                 refreshRules()
                 if (!replyNowSender.isNullOrBlank() && !replyNowText.isNullOrBlank()) {
-                    val sendRes = SmsHelper.sendSms(context, replyNowSender, replyNowText)
+                    val sendRes = SmsHelper.sendSms(context, replyNowSender, replyNowText, replyNowSubId)
                     if (sendRes.isSuccess) {
                         Toast.makeText(
                             context,
@@ -314,6 +361,22 @@ fun AutoReplyHomeScreen(
 
     if (showTester) {
         TestMatchDialog(onDismiss = { showTester = false })
+    }
+
+    if (showKeepAlive) {
+        KeepAliveCheckDialog(
+            permissionTick = permissionTick,
+            onRequestPermissions = onRequestPermissions,
+            onDismiss = { showKeepAlive = false }
+        )
+    }
+
+    if (showLogs) {
+        ExecutionLogDialog(onDismiss = { showLogs = false })
+    }
+
+    if (showUpdate) {
+        UpdateCheckDialog(onDismiss = { showUpdate = false })
     }
 }
 
@@ -503,7 +566,7 @@ private fun SmartTeachDialog(
     permissionTick: Int,
     onRequestPermissions: () -> Unit,
     onDismiss: () -> Unit,
-    onSaveLearnedRule: (rule: KeywordRule, replyNowSender: String?, replyNowText: String?) -> Unit,
+    onSaveLearnedRule: (rule: KeywordRule, replyNowSender: String?, replyNowText: String?, replyNowSubId: Int) -> Unit,
     onSwitchToAdvanced: (draftRule: KeywordRule) -> Unit
 ) {
     val context = LocalContext.current
@@ -514,6 +577,7 @@ private fun SmartTeachDialog(
     var showAllRecent by remember { mutableStateOf(false) }
 
     var selectedSender by remember { mutableStateOf("") }
+    var selectedSubId by remember { mutableStateOf(-1) }
     var sampleSms by remember { mutableStateOf("") }
     var userReply by remember { mutableStateOf("") }
     var approvedNames by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -662,6 +726,7 @@ private fun SmartTeachDialog(
                                     OutlinedCard(
                                         onClick = {
                                             selectedSender = item.sender
+                                            selectedSubId = item.subId
                                             sampleSms = item.body
                                             errorMsg = null
                                         },
@@ -929,7 +994,7 @@ private fun SmartTeachDialog(
                                 Button(
                                     onClick = {
                                         buildFinalRule()?.let { rule ->
-                                            onSaveLearnedRule(rule, selectedSender, draft.renderedPreview)
+                                            onSaveLearnedRule(rule, selectedSender, draft.renderedPreview, selectedSubId)
                                         }
                                     },
                                     modifier = Modifier.fillMaxWidth()
@@ -939,7 +1004,7 @@ private fun SmartTeachDialog(
                                 OutlinedButton(
                                     onClick = {
                                         buildFinalRule()?.let { rule ->
-                                            onSaveLearnedRule(rule, null, null)
+                                            onSaveLearnedRule(rule, null, null, -1)
                                         }
                                     },
                                     modifier = Modifier.fillMaxWidth()
@@ -950,7 +1015,7 @@ private fun SmartTeachDialog(
                                 Button(
                                     onClick = {
                                         buildFinalRule()?.let { rule ->
-                                            onSaveLearnedRule(rule, null, null)
+                                            onSaveLearnedRule(rule, null, null, -1)
                                         }
                                     },
                                     modifier = Modifier.fillMaxWidth()
@@ -1913,6 +1978,483 @@ private fun TestMatchDialog(onDismiss: () -> Unit) {
             }
         },
         confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        }
+    )
+}
+
+@Composable
+private fun KeepAliveCheckDialog(
+    permissionTick: Int,
+    onRequestPermissions: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var checkTick by remember { mutableStateOf(0) }
+
+    val status = remember(permissionTick, checkTick) {
+        val receiveGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECEIVE_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+        val readGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+        val sendGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.SEND_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+        val phoneGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        val pm = context.getSystemService(PowerManager::class.java)
+        val ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+        val enabledListeners = Settings.Secure.getString(
+            context.contentResolver,
+            "enabled_notification_listeners"
+        ).orEmpty()
+        val notifListenerEnabled = enabledListeners.contains(context.packageName)
+        Triple(
+            receiveGranted && readGranted && sendGranted && phoneGranted,
+            ignoringBattery,
+            notifListenerEnabled
+        )
+    }
+
+    val (smsReady, batteryFree, notifReady) = status
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("保活与权限体检") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                StatusCheckRow(
+                    title = "基础短信与双卡权限",
+                    passed = smsReady,
+                    desc = if (smsReady) "已授予接收、读取、发送及卡槽识别权限"
+                    else "有权限未授予，可能导致收不到或无法识别双卡",
+                    actionLabel = if (smsReady) null else "去授权",
+                    onAction = {
+                        onRequestPermissions()
+                        checkTick++
+                    }
+                )
+
+                StatusCheckRow(
+                    title = "电池优化白名单（防杀后台）",
+                    passed = batteryFree,
+                    desc = if (batteryFree) "已设为无限制，后台更稳"
+                    else "建议改为“无限制”，避免锁屏后被系统冻结",
+                    actionLabel = if (batteryFree) null else "去设置",
+                    onAction = {
+                        val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:${context.packageName}")
+                        }
+                        runCatching { context.startActivity(directIntent) }
+                            .onFailure {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                }
+                            }
+                        checkTick++
+                    }
+                )
+
+                StatusCheckRow(
+                    title = "通知监听兜底与保活",
+                    passed = notifReady,
+                    desc = if (notifReady) "已开启（国产 ROM 合法高权重保活 + 广播被吞兜底）"
+                    else "强烈建议开启！可在短信广播被拦截时兜底捕获",
+                    actionLabel = if (notifReady) "查看" else "去开启",
+                    onAction = {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        }
+                        checkTick++
+                    }
+                )
+
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "国产手机还需手动核对这 4 项（防止只收不发/需要手点）：",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "1. 应用详情 → 权限 → 把「发送短信」「通知类短信」都设为“始终允许”（不要选“每次询问”）\n" +
+                                "2. 系统设置搜「付费短信 / 特殊应用权限」→ 找到本 App 设为“始终允许”（解决发 1069/10086 需要手点发送）\n" +
+                                "3. 打开「自启动 / 允许后台关联启动」，并在最近任务栏加锁\n" +
+                                "4. 双卡手机在「SIM 卡管理」中不要选“每次询问”，本版也已支持来信卡槽原路回复",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        TextButton(
+                            onClick = {
+                                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.parse("package:${context.packageName}")
+                                }
+                                runCatching { context.startActivity(intent) }
+                            },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                        ) {
+                            Text("打开本应用系统设置详情页 →")
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                AutoReplyForegroundService.startKeepAlive(context)
+                checkTick++
+            }) {
+                Text("刷新状态")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        }
+    )
+}
+
+@Composable
+private fun StatusCheckRow(
+    title: String,
+    passed: Boolean,
+    desc: String,
+    actionLabel: String?,
+    onAction: () -> Unit
+) {
+    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "${if (passed) "✓" else "⚠"} $title",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (passed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                )
+                Text(
+                    text = desc,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (actionLabel != null) {
+                TextButton(onClick = onAction) {
+                    Text(actionLabel)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExecutionLogDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    var refreshTick by remember { mutableStateOf(0) }
+    val logs = remember(refreshTick) { ExecutionLogStore.getLogs(context) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("真实运行与发送回执日志") },
+        text = {
+            if (logs.isEmpty()) {
+                Text(
+                    text = "暂无记录。收到真实短信或触发发送后，这里会显示来源通道（广播/收件箱/通知）、卡槽、命中原因以及运营商/系统发送回执。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(logs) { item ->
+                        Surface(
+                            color = if (item.success) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                            },
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "[${item.channel}] ${item.sender}${if (item.subId > 0) " (卡ID:${item.subId})" else ""}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = formatRecentTime(item.timestampMs),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = item.summary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                if (item.detail.isNotBlank()) {
+                                    Text(
+                                        text = item.detail,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = { refreshTick++ }) {
+                    Text("刷新")
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("关闭")
+                }
+            }
+        },
+        dismissButton = {
+            if (logs.isNotEmpty()) {
+                TextButton(
+                    onClick = {
+                        ExecutionLogStore.clear(context)
+                        refreshTick++
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("清空")
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun UpdateCheckDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val currentVersion = remember { AppUpdater.getCurrentVersionName(context) }
+
+    var checking by remember { mutableStateOf(false) }
+    var downloading by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf(0) }
+    var releaseInfo by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    fun openUrl(url: String) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+            .onFailure {
+                Toast.makeText(context, "无法打开浏览器：$url", Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("手动检查版本更新") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "当前版本：v$currentVersion\n更新源：GitHub Releases（${AppUpdater.GITHUB_OWNER}/${AppUpdater.GITHUB_REPO}）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "本应用不会在后台静默自动更新，只有您手动点击下方按钮时才会检查和下载新版本。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (checking) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text("正在连接 GitHub 查询最新版本...", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+
+                if (errorMessage != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = errorMessage!!,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                if (statusMessage != null) {
+                    Text(
+                        text = statusMessage!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                val info = releaseInfo
+                if (info != null) {
+                    Surface(
+                        color = if (info.isNewer) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = if (info.isNewer) "发现新版本：${info.tagName}" else "当前已是最新版本（${info.tagName}）",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (info.notes.isNotBlank()) {
+                                Text(
+                                    text = info.notes,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            if (info.apkSizeBytes > 0L) {
+                                val mb = info.apkSizeBytes / (1024.0 * 1024.0)
+                                Text(
+                                    text = "安装包大小：${String.format(Locale.US, "%.1f", mb)} MB",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (downloading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        LinearProgressIndicator(
+                            progress = { downloadProgress / 100f },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "正在下载安装包：$downloadProgress%",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+
+                if (!checking && !downloading) {
+                    val infoNow = releaseInfo
+                    if (infoNow != null && infoNow.isNewer && !infoNow.apkDownloadUrl.isNullOrBlank()) {
+                        Button(
+                            onClick = {
+                                downloading = true
+                                downloadProgress = 0
+                                errorMessage = null
+                                statusMessage = null
+                                scope.launch {
+                                    val dlRes = AppUpdater.downloadApk(
+                                        context = context,
+                                        downloadUrl = infoNow.apkDownloadUrl,
+                                        fileName = infoNow.apkFileName ?: "xiyu-${infoNow.tagName}.apk",
+                                        onProgress = { pct -> downloadProgress = pct }
+                                    )
+                                    downloading = false
+                                    dlRes.onSuccess { file ->
+                                        statusMessage = "下载完成，正在调起系统安装器..."
+                                        AppUpdater.installApk(context, file).onFailure { err ->
+                                            errorMessage = "调起安装失败（请允许安装未知应用）：${err.message}"
+                                        }
+                                    }.onFailure { err ->
+                                        errorMessage = "下载失败：${err.message ?: "请检查网络或点浏览器下载"}"
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("下载并安装新版 ${infoNow.tagName}")
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                checking = true
+                                errorMessage = null
+                                statusMessage = null
+                                scope.launch {
+                                    val res = AppUpdater.checkLatestRelease(context)
+                                    checking = false
+                                    res.onSuccess { releaseInfo = it }
+                                        .onFailure { errorMessage = it.message ?: "检查更新失败" }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (releaseInfo == null) "立即检查新版本" else "重新检查")
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                openUrl(releaseInfo?.htmlUrl ?: AppUpdater.RELEASES_PAGE_URL)
+            }) {
+                Text("浏览器打开 GitHub")
+            }
+        },
+        dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("关闭")
             }

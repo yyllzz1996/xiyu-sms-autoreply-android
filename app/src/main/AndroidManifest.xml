@@ -5,14 +5,23 @@
         android:name="android.hardware.telephony"
         android:required="false" />
 
-    <!-- 核心短信接收、读取收件箱（用于傻瓜式点选真短信示范）与发送权限 -->
+    <!-- 核心短信接收、读取收件箱、发送与双卡状态读取权限 -->
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
     <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
+
+    <!-- 保活与开机自启权限 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- 手动检查 GitHub 版本与安装 APK 权限 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="true"
@@ -29,6 +38,17 @@
             </intent-filter>
         </activity>
 
+        <!-- FileProvider 用于手动下载新版 APK 后调起系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <!-- 监听系统短信广播 -->
         <receiver
             android:name=".SmsBroadcastReceiver"
@@ -39,10 +59,40 @@
             </intent-filter>
         </receiver>
 
-        <!-- 常驻前台服务，避免后台被系统回收 -->
+        <!-- 接收短信发送回执（排查是否被系统/短号策略拦截） -->
+        <receiver
+            android:name=".SmsSentStatusReceiver"
+            android:exported="false" />
+
+        <!-- 开机或更新后自动拉起前台保活服务 -->
+        <receiver
+            android:name=".BootCompletedReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 常驻前台服务（使用 specialUse 避免 Android 15+ dataSync 6 小时超时强杀） -->
         <service
             android:name=".AutoReplyForegroundService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="sms_autoreply_monitor_and_delayed_sender" />
+        </service>
+
+        <!-- 通知监听服务：国产 ROM 合法高权重保活 + 广播被吞时的通知兜底通道 -->
+        <service
+            android:name=".SmsNotificationListenerService"
+            android:exported="true"
+            android:label="息语短信保活与兜底监听"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

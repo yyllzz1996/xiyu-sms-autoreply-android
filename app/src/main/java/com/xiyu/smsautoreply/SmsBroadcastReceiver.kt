@@ -3,10 +3,7 @@ package com.xiyu.smsautoreply
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Handler
-import android.os.Looper
 import android.provider.Telephony
-import android.util.Log
 
 class SmsBroadcastReceiver : BroadcastReceiver() {
 
@@ -16,7 +13,10 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
         if (messages.isNullOrEmpty()) return
 
-        RuleEngine.ensureInitialized(context)
+        val subId = intent.getIntExtra(
+            "subscription",
+            intent.getIntExtra("android.telephony.extra.SUBSCRIPTION_INDEX", -1)
+        )
 
         // 合并长短信分片，按发信人聚合完整正文
         val groupedBySender = messages.groupBy { it.originatingAddress.orEmpty() }
@@ -24,28 +24,13 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         for ((sender, segments) in groupedBySender) {
             if (sender.isBlank()) continue
             val fullBody = segments.joinToString(separator = "") { it.messageBody.orEmpty() }
-
-            // 缓存最近收到的真短信，方便用户在 App 内直接点选进行“傻瓜式示范教学”
-            SmsHelper.recordIncomingSms(context, sender, fullBody)
-
-            val decision = RuleEngine.evaluate(sender = sender, body = fullBody)
-            Log.i(TAG, "收到来自 $sender 的短信，决策：${decision.reason}")
-
-            if (decision.shouldReply && !decision.replyText.isNullOrBlank()) {
-                val pendingResult = goAsync()
-                val delayMs = (decision.delaySeconds * 1000L).coerceAtLeast(0L)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    try {
-                        SmsHelper.sendSms(context, sender, decision.replyText)
-                    } finally {
-                        pendingResult.finish()
-                    }
-                }, delayMs)
-            }
+            AutoReplyDispatcher.onIncomingSms(
+                context = context,
+                channel = "短信广播",
+                sender = sender,
+                body = fullBody,
+                subId = subId
+            )
         }
-    }
-
-    companion object {
-        private const val TAG = "SmsAutoReplyReceiver"
     }
 }
