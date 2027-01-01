@@ -15,6 +15,18 @@ android {
         versionName = "1.2.0"
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val ciKeystore = System.getenv("CI_DEBUG_KEYSTORE_PATH")
+            if (!ciKeystore.isNullOrBlank()) {
+                storeFile = file(ciKeystore)
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildFeatures {
         compose = true
     }
