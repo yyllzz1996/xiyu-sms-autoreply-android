@@ -62,103 +62,21 @@ object RuleEngine {
     private const val KEY_RULES_JSON = "rules_json"
     private const val KEY_MASTER_ENABLED = "master_enabled"
 
-    val defaultRules: List<KeywordRule> = listOf(
-        KeywordRule(
-            id = "rule-courier",
-            name = "快递 / 外卖放代收点",
-            enabled = false,
-            priority = 1,
-            keywords = listOf("快递", "包裹", "取件", "驿站", "外卖"),
-            matchMode = MatchMode.CONTAINS,
-            caseSensitive = false,
-            replyTemplate = "你好，我现在不太方便下楼，麻烦帮我把【触发词】放在门卫处或快递柜，非常感谢！",
-            senderScope = SenderScope.ALL,
-            senderList = listOf(),
-            cooldownMinutes = 15,
-            delaySeconds = 1,
-            scheduleEnabled = false,
-            scheduleStart = "08:00",
-            scheduleEnd = "21:00",
-            overrideQuietHours = true
-        ),
-        KeywordRule(
-            id = "rule-driving",
-            name = "开车 / 开会稍后回电",
-            enabled = false,
-            priority = 2,
-            keywords = listOf("在哪", "到了吗", "出发了吗", "回电话"),
-            matchMode = MatchMode.CONTAINS,
-            caseSensitive = false,
-            replyTemplate = "你好，我现在正在路上或开会（【当前时间】），看到您的消息了，大约 15 分钟内给您回电话。",
-            senderScope = SenderScope.BLACKLIST,
-            senderList = listOf("10086", "10010", "10000", "95588"),
-            cooldownMinutes = 10,
-            delaySeconds = 2,
-            scheduleEnabled = false,
-            scheduleStart = "09:00",
-            scheduleEnd = "20:00",
-            overrideQuietHours = false
-        ),
-        KeywordRule(
-            id = "rule-order-extract",
-            name = "自动提取单号并回复确认",
-            enabled = false,
-            priority = 3,
-            keywords = listOf("订单", "单号", "工单", "运单"),
-            matchMode = MatchMode.CONTAINS,
-            caseSensitive = false,
-            replyTemplate = "您好，已收到您发来的单号【短信里的单号】，我们会尽快为您核实处理并回复结果。",
-            senderScope = SenderScope.ALL,
-            senderList = listOf(),
-            cooldownMinutes = 5,
-            delaySeconds = 1,
-            scheduleEnabled = false,
-            scheduleStart = "09:00",
-            scheduleEnd = "18:00",
-            overrideQuietHours = false
-        ),
-        KeywordRule(
-            id = "rule-amount-extract",
-            name = "自动提取金额核对回执",
-            enabled = false,
-            priority = 4,
-            keywords = listOf("付款", "转账", "金额", "收款", "账单"),
-            matchMode = MatchMode.CONTAINS,
-            caseSensitive = false,
-            replyTemplate = "已收到金额【短信里的金额】元的相关通知（【当前时间】），稍后为您核对确认。",
-            senderScope = SenderScope.ALL,
-            senderList = listOf(),
-            cooldownMinutes = 30,
-            delaySeconds = 1,
-            scheduleEnabled = false,
-            scheduleStart = "09:00",
-            scheduleEnd = "21:00",
-            overrideQuietHours = false
-        ),
-        KeywordRule(
-            id = "rule-exact-booking",
-            name = "预约口令自动确认",
-            enabled = false,
-            priority = 5,
-            keywords = listOf("预约", "确认"),
-            matchMode = MatchMode.EXACT,
-            caseSensitive = false,
-            replyTemplate = "已收到您的「【触发词】」回复（【今天日期】 【当前时间】），稍后工作人员会与您联系确认。",
-            senderScope = SenderScope.ALL,
-            senderList = listOf(),
-            cooldownMinutes = 30,
-            delaySeconds = 0,
-            scheduleEnabled = false,
-            scheduleStart = "09:00",
-            scheduleEnd = "21:00",
-            overrideQuietHours = false
-        )
+    private val legacySampleRuleIds = setOf(
+        "rule-courier",
+        "rule-driving",
+        "rule-order-extract",
+        "rule-amount-extract",
+        "rule-exact-booking",
+        "rule-order-regex"
     )
+
+    val defaultRules: List<KeywordRule> = emptyList()
 
     @Volatile
     private var initialized = false
     private val rulesLock = Any()
-    private val mutableRules = mutableListOf<KeywordRule>().apply { addAll(defaultRules) }
+    private val mutableRules = mutableListOf<KeywordRule>()
 
     var masterEnabled: Boolean = true
     var quietHoursEnabled: Boolean = false
@@ -190,8 +108,14 @@ object RuleEngine {
             if (!jsonStr.isNullOrBlank()) {
                 val parsed = runCatching { decodeRules(jsonStr) }.getOrNull()
                 if (parsed != null) {
+                    val cleaned = parsed
+                        .filterNot { it.id in legacySampleRuleIds && !it.enabled }
+                        .map(::upgradeLegacyRuleIfNeeded)
                     mutableRules.clear()
-                    mutableRules.addAll(parsed.map(::upgradeLegacyRuleIfNeeded))
+                    mutableRules.addAll(cleaned)
+                    if (cleaned.size != parsed.size) {
+                        prefs.edit().putString(KEY_RULES_JSON, encodeRules(cleaned)).apply()
+                    }
                 }
             }
             initialized = true
@@ -199,18 +123,6 @@ object RuleEngine {
     }
 
     private fun upgradeLegacyRuleIfNeeded(rule: KeywordRule): KeywordRule {
-        // 将旧版未改动的正则示例升级为通俗提取规则，同时把所有旧版英文花括号变量转为中文标签
-        if (rule.id == "rule-order-regex" &&
-            rule.matchMode == MatchMode.REGEX &&
-            rule.keywords == listOf("ORD-\\d{6}", "订单\\d{6}")
-        ) {
-            return rule.copy(
-                name = "自动提取单号并回复确认",
-                keywords = listOf("订单", "单号", "工单", "运单"),
-                matchMode = MatchMode.CONTAINS,
-                replyTemplate = "您好，已收到您发来的单号【短信里的单号】，我们会尽快为您核实处理并回复结果。"
-            )
-        }
         val humanized = humanizeTemplate(rule.replyTemplate)
         return if (humanized != rule.replyTemplate) rule.copy(replyTemplate = humanized) else rule
     }

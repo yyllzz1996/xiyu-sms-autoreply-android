@@ -806,18 +806,6 @@ private fun SmartTeachDialog(
                             maxLines = 5,
                             modifier = Modifier.fillMaxWidth()
                         )
-
-                        if (sampleSms.isBlank()) {
-                            SuggestionChip(
-                                onClick = {
-                                    selectedSender = ""
-                                    sampleSms = "【工单审批】申请人：张三 发起了用车申请，随机码 839204，请于10分钟内回复 同意839204 完成审批。"
-                                    userReply = "同意 839204"
-                                    approvedNames = listOf("张三", "李四", "王五")
-                                },
-                                label = { Text("点此填入“多人姓名审批+6位数字”示例体验") }
-                            )
-                        }
                     }
                 }
 
@@ -1273,11 +1261,7 @@ private fun RuleEditorDialog(
         }
     }
 
-    var sampleSms by remember {
-        val firstKw = initialRule?.keywords?.firstOrNull() ?: "工单审批"
-        val firstPerson = initialRule?.approvedNames?.firstOrNull() ?: "张三"
-        mutableStateOf("【$firstKw】申请人：$firstPerson 提交了单号SF882910，金额198.5元，随机码839204")
-    }
+    var sampleSms by remember { mutableStateOf("") }
 
     val livePreview = remember(replyField.text, sampleSms, parsedKeywords, effectiveApprovedNames) {
         if (replyField.text.isBlank()) ""
@@ -1917,10 +1901,8 @@ private fun CustomExtractWizardDialog(
 
 @Composable
 private fun TestMatchDialog(onDismiss: () -> Unit) {
-    var sender by remember { mutableStateOf("10086") }
-    var body by remember {
-        mutableStateOf("【工单审批】申请人：李四 发起了用车申请，随机码 194726，请于10分钟内回复 同意194726 完成审批。")
-    }
+    var sender by remember { mutableStateOf("") }
+    var body by remember { mutableStateOf("") }
     val decision = remember(sender, body) {
         if (body.isBlank()) null
         else RuleEngine.evaluate(sender = sender, body = body, dryRun = true)
