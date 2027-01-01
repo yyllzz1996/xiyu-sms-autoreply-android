@@ -36,6 +36,7 @@ object AutoReplyDispatcher {
 
         if (ReplyPersistenceCore.isSmsExpired(effectiveSmsTs, nowMs)) {
             val ageMin = ((nowMs - effectiveSmsTs) / 60_000L).coerceAtLeast(10L)
+            ReplyPersistenceStore.recordExpiredSkip(appCtx, nowMs)
             Log.i(TAG, "[$channel] 来信距今已超过 10 分钟（约 ${ageMin} 分钟），按已过期跳过：$cleanSender")
             ExecutionLogStore.append(
                 context = appCtx,
@@ -114,8 +115,10 @@ object AutoReplyDispatcher {
      */
     fun drainDuePendingReplies(context: Context, trigger: String): List<PendingReplyTask> {
         val appCtx = context.applicationContext
-        val plan = ReplyPersistenceStore.claimDuePendingReplies(appCtx)
+        val nowMs = System.currentTimeMillis()
+        val plan = ReplyPersistenceStore.claimDuePendingReplies(appCtx, nowMs)
         for (expired in plan.expired) {
+            ReplyPersistenceStore.recordExpiredSkip(appCtx, nowMs)
             ExecutionLogStore.append(
                 context = appCtx,
                 channel = trigger,
@@ -123,7 +126,8 @@ object AutoReplyDispatcher {
                 subId = expired.subId,
                 summary = "已过期不再回复",
                 detail = "距离来信超过 10 分钟，按已过期跳过：${expired.text.take(24)}",
-                success = false
+                success = false,
+                timestampMs = nowMs
             )
         }
         for (task in plan.dueNow) {

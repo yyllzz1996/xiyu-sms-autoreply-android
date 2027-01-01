@@ -21,18 +21,19 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         // 合并长短信分片，按发信人聚合完整正文
         val groupedBySender = messages.groupBy { it.originatingAddress.orEmpty() }
 
+        // 广播通道以手机本地接收时刻为准，避免运营商短信中心时钟偏差误杀新鲜短信
+        val receivedAtMs = System.currentTimeMillis()
+
         for ((sender, segments) in groupedBySender) {
             if (sender.isBlank()) continue
             val fullBody = segments.joinToString(separator = "") { it.messageBody.orEmpty() }
-            val smsTs = segments.map { it.timestampMillis }.filter { it > 0L }.minOrNull()
-                ?: System.currentTimeMillis()
             AutoReplyDispatcher.onIncomingSms(
                 context = context,
                 channel = "短信广播",
                 sender = sender,
                 body = fullBody,
                 subId = subId,
-                smsTimestampMs = smsTs
+                smsTimestampMs = receivedAtMs
             )
         }
     }

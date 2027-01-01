@@ -2031,6 +2031,8 @@ private fun KeepAliveCheckDialog(
     val pendingCount = remember(checkTick) { ReplyPersistenceStore.getPendingCount(context) }
     val lastCatchUpAt = remember(checkTick) { ReplyPersistenceStore.getLastCatchUpAt(context) }
     val lastWatchdogAt = remember(checkTick) { ReplyPersistenceStore.getLastWatchdogAt(context) }
+    val expiredSkipCount = remember(checkTick) { ReplyPersistenceStore.getExpiredSkipCount(context) }
+    val lastExpiredSkipAt = remember(checkTick) { ReplyPersistenceStore.getLastExpiredSkipAt(context) }
     val oemBrand = remember { OemSettingsNavigator.detectBrand() }
     val oemShortcuts = remember { OemSettingsNavigator.shortcutsForCurrentDevice() }
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
@@ -2069,6 +2071,29 @@ private fun KeepAliveCheckDialog(
                             "已触发补漏与队列检查（扫描最近10分钟 $scanned 条收件箱短信）",
                             Toast.LENGTH_SHORT
                         ).show()
+                        checkTick++
+                    }
+                )
+
+                StatusCheckRow(
+                    title = "已过期不再回复统计（保活晴雨表）",
+                    passed = expiredSkipCount == 0,
+                    desc = buildString {
+                        append("累计超 10 分钟跳过：$expiredSkipCount 次")
+                        if (lastExpiredSkipAt > 0L) {
+                            append("（最近：${timeFmt.format(Date(lastExpiredSkipAt))}）")
+                        }
+                        append("\n")
+                        when {
+                            expiredSkipCount == 0 -> append("保活正常，未发生超过 10 分钟的超时漏回")
+                            expiredSkipCount <= 2 -> append("偶发被杀后台导致超时，建议持续观察")
+                            else -> append("频繁出现说明保活设置未开全或系统杀后台过凶，请核对下方自启动与电池无限制")
+                        }
+                    },
+                    actionLabel = if (expiredSkipCount > 0) "清零" else null,
+                    onAction = {
+                        ReplyPersistenceStore.resetExpiredSkipStats(context)
+                        Toast.makeText(context, "已清零过期跳过计数，可重新观察保活表现", Toast.LENGTH_SHORT).show()
                         checkTick++
                     }
                 )

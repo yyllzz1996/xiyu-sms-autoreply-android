@@ -112,6 +112,8 @@ object ReplyPersistenceStore {
     private const val KEY_MONITOR_STARTED_AT = "monitor_started_at_ms"
     private const val KEY_LAST_CATCHUP_AT = "last_catchup_at_ms"
     private const val KEY_LAST_WATCHDOG_AT = "last_watchdog_at_ms"
+    private const val KEY_EXPIRED_SKIP_COUNT = "expired_skip_count"
+    private const val KEY_LAST_EXPIRED_SKIP_AT = "last_expired_skip_at_ms"
     private val lock = Any()
 
     fun ensureMonitoringBaseline(context: Context, nowMs: Long = System.currentTimeMillis()): Long {
@@ -232,6 +234,38 @@ object ReplyPersistenceStore {
     fun getLastWatchdogAt(context: Context): Long {
         synchronized(lock) {
             return prefs(context).getLong(KEY_LAST_WATCHDOG_AT, 0L)
+        }
+    }
+
+    fun recordExpiredSkip(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        synchronized(lock) {
+            val p = prefs(context)
+            val nextCount = p.getInt(KEY_EXPIRED_SKIP_COUNT, 0) + 1
+            p.edit()
+                .putInt(KEY_EXPIRED_SKIP_COUNT, nextCount)
+                .putLong(KEY_LAST_EXPIRED_SKIP_AT, nowMs)
+                .apply()
+        }
+    }
+
+    fun getExpiredSkipCount(context: Context): Int {
+        synchronized(lock) {
+            return prefs(context).getInt(KEY_EXPIRED_SKIP_COUNT, 0)
+        }
+    }
+
+    fun getLastExpiredSkipAt(context: Context): Long {
+        synchronized(lock) {
+            return prefs(context).getLong(KEY_LAST_EXPIRED_SKIP_AT, 0L)
+        }
+    }
+
+    fun resetExpiredSkipStats(context: Context) {
+        synchronized(lock) {
+            prefs(context).edit()
+                .putInt(KEY_EXPIRED_SKIP_COUNT, 0)
+                .putLong(KEY_LAST_EXPIRED_SKIP_AT, 0L)
+                .apply()
         }
     }
 
