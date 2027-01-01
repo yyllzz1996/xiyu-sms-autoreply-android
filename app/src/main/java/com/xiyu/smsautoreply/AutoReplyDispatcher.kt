@@ -5,9 +5,7 @@ import android.util.Log
 
 object AutoReplyDispatcher {
     private const val TAG = "AutoReplyDispatcher"
-    private const val DEDUP_WINDOW_MS = 60_000L
-    private val recentHandledMap = LinkedHashMap<String, Long>()
-    private val lock = Any()
+    const val DEFAULT_CATCHUP_WINDOW_MS = 10 * 60_000L
 
     fun onIncomingSms(
         context: Context,
@@ -20,24 +18,20 @@ object AutoReplyDispatcher {
         val cleanBody = body.trim()
         if (cleanSender.isEmpty() || cleanBody.isEmpty()) return
 
+        val appCtx = context.applicationContext
         val nowMs = System.currentTimeMillis()
-        val dedupKey = "${RuleEngine.normalizePhone(cleanSender)}|${cleanBody.hashCode()}"
-        val isDuplicate = synchronized(lock) {
-            pruneOldEntriesLocked(nowMs)
-            val prev = recentHandledMap[dedupKey]
-            if (prev != null && (nowMs - prev) < DEDUP_WINDOW_MS) {
-                true
-            } else {
-                recentHandledMap[dedupKey] = nowMs
-                false
-            }
-        }
-        if (isDuplicate) {
-            Log.d(TAG, "[$channel] 60秒内已由其他通道处理，跳过重复：$cleanSender")
+        val normalizedSender = RuleEngine.normalizePhone(cleanSender)
+        val isFirstTime = ReplyPersistenceStore.tryMarkHandled(
+            context = appCtx,
+            normalizedSender = normalizedSender,
+            body = cleanBody,
+            nowMs = nowMs
+        )
+        if (!isFirstTime) {
+            Log.d(TAG, "[$channel] 30分钟持久化去重命中，跳过重复：$cleanSender")
             return
         }
 
-        val appCtx = context.applicationContext
         RuleEngine.ensureInitialized(appCtx)
         SmsHelper.recordIncomingSms(appCtx, cleanSender, cleanBody, nowMs, subId)
 
@@ -53,24 +47,34 @@ object AutoReplyDispatcher {
                 sender = cleanSender,
                 subId = subId,
                 summary = decision.reason,
-                detail = "准备${if (delaySec > 0) "停顿 ${delaySec} 秒后" else "立即"}回复：$replyText",
+                detail = "已落盘待发，${if (delaySec > 0) "停顿 ${delaySec} 秒后" else "立即"}回复：$replyText",
                 success = true,
                 timestampMs = nowMs
             )
 
-            val scheduled = runCatching {
-                AutoReplyForegroundService.scheduleReply(
-                    context = appCtx,
-                    destination = cleanSender,
-                    text = replyText,
-                    subId = subId,
-                    delaySeconds = delaySec
-                )
-            }.isSuccess
+            // 先持久化待发任务，即使进程在延迟期间被杀，服务恢复或看门狗也能续发
+            ReplyPersistenceStore.enqueuePendingReply(
+                context = appCtx,
+                destination = cleanSender,
+                text = replyText,
+                subId = subId,
+                delaySeconds = delaySec,
+                sourceChannel = channel,
+                nowMs = nowMs
+            )
 
-            if (!scheduled) {
-                Log.w(TAG, "无法拉起前台服务调度回复，直接调用 SmsHelper.sendSms 兜底")
-                SmsHelper.sendSms(appCtx, cleanSender, replyText, subId)
+            val startResult = AutoReplyForegroundService.triggerPendingDrain(
+                context = appCtx,
+                source = channel
+            )
+            if (startResult !is StartServiceResult.Started) {
+                if (delaySec == 0) {
+                    Log.w(TAG, "前台服务未能立即拉起，直接排空待发队列兜底")
+                    drainDuePendingReplies(appCtx, trigger = "$channel-直接兜底")
+                } else {
+                    Log.w(TAG, "前台服务受限，已交由 WorkManager 在 ${delaySec}s 后唤醒补发")
+                    KeepAliveWatchdogWorker.enqueueDelayedDrain(appCtx, delaySec.toLong())
+                }
             }
         } else {
             ExecutionLogStore.append(
@@ -86,13 +90,70 @@ object AutoReplyDispatcher {
         }
     }
 
-    private fun pruneOldEntriesLocked(nowMs: Long) {
-        val iterator = recentHandledMap.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            if ((nowMs - entry.value) >= DEDUP_WINDOW_MS) {
-                iterator.remove()
-            }
+    /**
+     * 原子认领并发送所有已到期的持久化待发任务，返回尚未到期的任务供调用方预约定时。
+     */
+    fun drainDuePendingReplies(context: Context, trigger: String): List<PendingReplyTask> {
+        val appCtx = context.applicationContext
+        val plan = ReplyPersistenceStore.claimDuePendingReplies(appCtx)
+        for (expired in plan.expired) {
+            ExecutionLogStore.append(
+                context = appCtx,
+                channel = trigger,
+                sender = expired.destination,
+                subId = expired.subId,
+                summary = "待发任务超时已跳过",
+                detail = "超过 30 分钟未发出，已放弃：${expired.text.take(24)}",
+                success = false
+            )
         }
+        for (task in plan.dueNow) {
+            Log.i(TAG, "[$trigger] 执行持久化待发任务：${task.destination} (subId=${task.subId})")
+            SmsHelper.sendSms(appCtx, task.destination, task.text, task.subId)
+        }
+        return plan.remaining
+    }
+
+    /**
+     * 补漏扫描：扫描最近 windowMs（默认 10 分钟）内收件箱短信，补处理进程被杀期间漏掉的消息。
+     * 返回本轮扫描到的候选短信数量（去重后仅处理未处理过的）。
+     */
+    fun runCatchUpScan(
+        context: Context,
+        windowMs: Long = DEFAULT_CATCHUP_WINDOW_MS,
+        trigger: String
+    ): Int {
+        val appCtx = context.applicationContext
+        RuleEngine.ensureInitialized(appCtx)
+        if (!RuleEngine.masterEnabled) return 0
+
+        val nowMs = System.currentTimeMillis()
+        val baseline = ReplyPersistenceStore.ensureMonitoringBaseline(appCtx, nowMs)
+        val sinceMs = ReplyPersistenceCore.computeEffectiveCatchUpSince(
+            nowMs = nowMs,
+            windowMs = windowMs,
+            monitoringStartedAtMs = baseline
+        )
+        val candidates = SmsHelper.queryInboxSince(appCtx, sinceMs = sinceMs, limit = 20)
+        ReplyPersistenceStore.recordCatchUpScan(appCtx, nowMs)
+
+        var processed = 0
+        for (sms in candidates) {
+            val beforeKey = ReplyPersistenceCore.buildDedupKey(
+                RuleEngine.normalizePhone(sms.sender),
+                sms.body
+            )
+            // onIncomingSms 内部自带持久化去重，重复调用完全幂等
+            Log.d(TAG, "[$trigger] 补漏检查短信 key=$beforeKey ts=${sms.timestampMs}")
+            onIncomingSms(
+                context = appCtx,
+                channel = "补漏扫描($trigger)",
+                sender = sms.sender,
+                body = sms.body,
+                subId = sms.subId
+            )
+            processed++
+        }
+        return processed
     }
 }

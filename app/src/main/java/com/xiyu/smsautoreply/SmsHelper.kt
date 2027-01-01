@@ -173,6 +173,53 @@ object SmsHelper {
         return querySystemInboxSms(context, limit = 1).firstOrNull()
     }
 
+    fun queryInboxSince(context: Context, sinceMs: Long, limit: Int = 20): List<RecentSmsItem> {
+        val hasReadSms = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasReadSms) return emptyList()
+
+        return runCatching {
+            val list = mutableListOf<RecentSmsItem>()
+            val projection = arrayOf(
+                Telephony.Sms.ADDRESS,
+                Telephony.Sms.BODY,
+                Telephony.Sms.DATE,
+                Telephony.Sms.SUBSCRIPTION_ID
+            )
+            context.contentResolver.query(
+                Telephony.Sms.Inbox.CONTENT_URI,
+                projection,
+                "${Telephony.Sms.DATE} >= ?",
+                arrayOf(sinceMs.toString()),
+                "${Telephony.Sms.DATE} ASC"
+            )?.use { cursor ->
+                val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
+                val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
+                val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
+                val subIdx = cursor.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
+                while (cursor.moveToNext() && list.size < limit) {
+                    val sender = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty().trim() else ""
+                    val body = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty().trim() else ""
+                    val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
+                    val subId = if (subIdx >= 0 && !cursor.isNull(subIdx)) cursor.getInt(subIdx) else -1
+                    if (sender.isNotEmpty() && body.isNotEmpty()) {
+                        list.add(
+                            RecentSmsItem(
+                                sender = sender,
+                                body = body,
+                                timestampMs = date,
+                                subId = subId
+                            )
+                        )
+                    }
+                }
+            }
+            list
+        }.getOrDefault(emptyList())
+    }
+
     private fun loadCachedBroadcastSms(context: Context): List<RecentSmsItem> {
         val json = context.applicationContext
             .getSharedPreferences(PREFS_RECENT, Context.MODE_PRIVATE)

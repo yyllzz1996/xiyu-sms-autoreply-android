@@ -1,6 +1,7 @@
 package com.xiyu.smsautoreply
 
 import android.app.Notification
+import android.content.ComponentName
 import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
@@ -14,7 +15,18 @@ class SmsNotificationListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         Log.i(TAG, "通知监听服务已连接，拉起保活前台服务")
-        AutoReplyForegroundService.startKeepAlive(applicationContext)
+        KeepAliveWatchdogWorker.ensurePeriodic(applicationContext)
+        AutoReplyForegroundService.startKeepAlive(applicationContext, source = "通知监听连接")
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        Log.w(TAG, "通知监听服务断开，请求系统重新绑定")
+        runCatching {
+            requestRebind(ComponentName(this, SmsNotificationListenerService::class.java))
+        }.onFailure { err ->
+            Log.w(TAG, "requestRebind 失败：${err.message}")
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {

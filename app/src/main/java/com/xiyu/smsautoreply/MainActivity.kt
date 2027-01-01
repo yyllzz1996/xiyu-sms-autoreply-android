@@ -97,7 +97,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startForegroundKeepAlive() {
-        AutoReplyForegroundService.startKeepAlive(this)
+        KeepAliveWatchdogWorker.ensurePeriodic(this)
+        AutoReplyForegroundService.startKeepAlive(this, source = "主界面启动")
     }
 }
 
@@ -2026,10 +2027,17 @@ private fun KeepAliveCheckDialog(
     }
 
     val (smsReady, batteryFree, notifReady) = status
+    val serviceRunning = remember(checkTick) { AutoReplyForegroundService.isRunning }
+    val pendingCount = remember(checkTick) { ReplyPersistenceStore.getPendingCount(context) }
+    val lastCatchUpAt = remember(checkTick) { ReplyPersistenceStore.getLastCatchUpAt(context) }
+    val lastWatchdogAt = remember(checkTick) { ReplyPersistenceStore.getLastWatchdogAt(context) }
+    val oemBrand = remember { OemSettingsNavigator.detectBrand() }
+    val oemShortcuts = remember { OemSettingsNavigator.shortcutsForCurrentDevice() }
+    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("保活与权限体检") },
+        title = { Text("保活与自愈体检") },
         text = {
             Column(
                 modifier = Modifier
@@ -2037,6 +2045,34 @@ private fun KeepAliveCheckDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                StatusCheckRow(
+                    title = "守护服务与补漏看门狗",
+                    passed = serviceRunning,
+                    desc = buildString {
+                        append(if (serviceRunning) "前台守护运行中" else "前台守护未运行（看门狗每15分钟巡检拉起）")
+                        append(" · 待发队列 $pendingCount 条")
+                        if (lastCatchUpAt > 0L) {
+                            append("\n上次补漏：${timeFmt.format(Date(lastCatchUpAt))}")
+                        }
+                        if (lastWatchdogAt > 0L) {
+                            append(" · 看门狗：${timeFmt.format(Date(lastWatchdogAt))}")
+                        }
+                    },
+                    actionLabel = "立即补漏",
+                    onAction = {
+                        KeepAliveWatchdogWorker.ensurePeriodic(context)
+                        AutoReplyForegroundService.startKeepAlive(context, source = "体检页手动")
+                        AutoReplyDispatcher.drainDuePendingReplies(context, trigger = "体检页手动")
+                        val scanned = AutoReplyDispatcher.runCatchUpScan(context, trigger = "体检页手动")
+                        Toast.makeText(
+                            context,
+                            "已触发补漏与队列检查（扫描最近10分钟 $scanned 条收件箱短信）",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        checkTick++
+                    }
+                )
+
                 StatusCheckRow(
                     title = "基础短信与双卡权限",
                     passed = smsReady,
@@ -2090,26 +2126,46 @@ private fun KeepAliveCheckDialog(
                 ) {
                     Column(
                         modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "国产手机还需手动核对这 4 项（防止只收不发/需要手点）：",
+                            text = "国产手机关键开关直达（当前识别：${oemBrand.displayName}）：",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold
                         )
+                        if (oemShortcuts.isNotEmpty()) {
+                            oemShortcuts.forEach { shortcut ->
+                                OutlinedButton(
+                                    onClick = {
+                                        OemSettingsNavigator.openShortcut(context, shortcut)
+                                        checkTick++
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        Text(
+                                            text = "${shortcut.title} →",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = shortcut.subtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         Text(
-                            text = "1. 应用详情 → 权限 → 把「发送短信」「通知类短信」都设为“始终允许”（不要选“每次询问”）\n" +
-                                "2. 系统设置搜「付费短信 / 特殊应用权限」→ 找到本 App 设为“始终允许”（解决发 1069/10086 需要手点发送）\n" +
-                                "3. 打开「自启动 / 允许后台关联启动」，并在最近任务栏加锁\n" +
-                                "4. 双卡手机在「SIM 卡管理」中不要选“每次询问”，本版也已支持来信卡槽原路回复",
+                            text = "核对清单：1.「发送短信 / 通知类短信」均设为始终允许；2. 系统「付费短信/特殊权限」设为始终允许；3. 开启自启动并在最近任务加锁。",
                             style = MaterialTheme.typography.bodySmall
                         )
                         TextButton(
                             onClick = {
-                                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                    data = Uri.parse("package:${context.packageName}")
-                                }
-                                runCatching { context.startActivity(intent) }
+                                OemSettingsNavigator.openAppDetails(context)
+                                checkTick++
                             },
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
                         ) {
@@ -2121,7 +2177,8 @@ private fun KeepAliveCheckDialog(
         },
         confirmButton = {
             TextButton(onClick = {
-                AutoReplyForegroundService.startKeepAlive(context)
+                KeepAliveWatchdogWorker.ensurePeriodic(context)
+                AutoReplyForegroundService.startKeepAlive(context, source = "体检页刷新")
                 checkTick++
             }) {
                 Text("刷新状态")

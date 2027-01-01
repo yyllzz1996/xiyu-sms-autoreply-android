@@ -14,16 +14,20 @@ class BootCompletedReceiver : BroadcastReceiver() {
         if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) {
             return
         }
+        val appCtx = context.applicationContext
         val canReceive = ContextCompat.checkSelfPermission(
-            context,
+            appCtx,
             Manifest.permission.RECEIVE_SMS
         ) == PackageManager.PERMISSION_GRANTED
         val canSend = ContextCompat.checkSelfPermission(
-            context,
+            appCtx,
             Manifest.permission.SEND_SMS
         ) == PackageManager.PERMISSION_GRANTED
         if (canReceive && canSend) {
-            AutoReplyForegroundService.startKeepAlive(context)
+            KeepAliveWatchdogWorker.ensurePeriodic(appCtx)
+            KeepAliveWatchdogWorker.enqueueOneShotRecovery(appCtx, delaySeconds = 5L)
+            val source = if (action == Intent.ACTION_BOOT_COMPLETED) "开机自启" else "应用更新"
+            AutoReplyForegroundService.startKeepAlive(appCtx, source = source)
         }
     }
 }
