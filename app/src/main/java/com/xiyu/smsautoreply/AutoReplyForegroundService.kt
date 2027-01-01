@@ -170,7 +170,8 @@ class AutoReplyForegroundService : Service() {
                 channel = "收件箱兜底",
                 sender = latest.sender,
                 body = latest.body,
-                subId = latest.subId
+                subId = latest.subId,
+                smsTimestampMs = latest.timestampMs
             )
         }, 600L)
     }

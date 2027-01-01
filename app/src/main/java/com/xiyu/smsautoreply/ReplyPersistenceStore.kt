@@ -17,7 +17,8 @@ data class PendingReplyTask(
     val subId: Int,
     val dueAtMs: Long,
     val createdAtMs: Long,
-    val sourceChannel: String
+    val sourceChannel: String,
+    val smsTimestampMs: Long = createdAtMs
 )
 
 data class PendingDrainPlan(
@@ -30,10 +31,20 @@ internal object ReplyPersistenceCore {
     const val DEDUP_RETENTION_MS = 30 * 60_000L
     const val MAX_HANDLED_RECORDS = 200
     const val MAX_PENDING_TASKS = 50
-    const val PENDING_EXPIRY_MS = 30 * 60_000L
+    const val MAX_REPLY_AGE_MS = 10 * 60_000L
+    const val PENDING_EXPIRY_MS = MAX_REPLY_AGE_MS
 
     fun buildDedupKey(normalizedSender: String, body: String): String {
         return "$normalizedSender|${body.trim().hashCode()}"
+    }
+
+    fun isSmsExpired(
+        smsTimestampMs: Long,
+        nowMs: Long,
+        maxAgeMs: Long = MAX_REPLY_AGE_MS
+    ): Boolean {
+        if (smsTimestampMs <= 0L) return false
+        return (nowMs - smsTimestampMs) > maxAgeMs
     }
 
     fun pruneHandled(
@@ -66,8 +77,13 @@ internal object ReplyPersistenceCore {
         val remaining = mutableListOf<PendingReplyTask>()
         val expired = mutableListOf<PendingReplyTask>()
         for (task in tasks.sortedBy { it.dueAtMs }) {
+            val originTs = when {
+                task.smsTimestampMs > 0L -> task.smsTimestampMs
+                task.createdAtMs > 0L -> task.createdAtMs
+                else -> task.dueAtMs
+            }
             when {
-                (nowMs - task.dueAtMs) > expiryMs -> expired.add(task)
+                (nowMs - originTs) > expiryMs -> expired.add(task)
                 task.dueAtMs <= nowMs -> dueNow.add(task)
                 else -> remaining.add(task)
             }
@@ -147,8 +163,10 @@ object ReplyPersistenceStore {
         subId: Int,
         delaySeconds: Int,
         sourceChannel: String,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        smsTimestampMs: Long = nowMs
     ): PendingReplyTask {
+        val effectiveSmsTs = if (smsTimestampMs > 0L) smsTimestampMs else nowMs
         val task = PendingReplyTask(
             id = UUID.randomUUID().toString(),
             destination = destination,
@@ -156,7 +174,8 @@ object ReplyPersistenceStore {
             subId = subId,
             dueAtMs = nowMs + delaySeconds.coerceAtLeast(0) * 1000L,
             createdAtMs = nowMs,
-            sourceChannel = sourceChannel
+            sourceChannel = sourceChannel,
+            smsTimestampMs = effectiveSmsTs
         )
         synchronized(lock) {
             val prefs = prefs(context)
@@ -260,15 +279,22 @@ object ReplyPersistenceStore {
                     val dest = obj.optString("destination")
                     val text = obj.optString("text")
                     if (id.isNotEmpty() && dest.isNotEmpty() && text.isNotEmpty()) {
+                        val dueAtMs = obj.optLong("dueAtMs", 0L)
+                        val createdAtMs = obj.optLong("createdAtMs", 0L)
+                        val smsTimestampMs = obj.optLong("smsTimestampMs", 0L)
+                            .takeIf { it > 0L }
+                            ?: createdAtMs.takeIf { it > 0L }
+                            ?: dueAtMs
                         add(
                             PendingReplyTask(
                                 id = id,
                                 destination = dest,
                                 text = text,
                                 subId = obj.optInt("subId", -1),
-                                dueAtMs = obj.optLong("dueAtMs", 0L),
-                                createdAtMs = obj.optLong("createdAtMs", 0L),
-                                sourceChannel = obj.optString("sourceChannel", "待发队列")
+                                dueAtMs = dueAtMs,
+                                createdAtMs = createdAtMs,
+                                sourceChannel = obj.optString("sourceChannel", "待发队列"),
+                                smsTimestampMs = smsTimestampMs
                             )
                         )
                     }
@@ -289,6 +315,7 @@ object ReplyPersistenceStore {
                     put("dueAtMs", t.dueAtMs)
                     put("createdAtMs", t.createdAtMs)
                     put("sourceChannel", t.sourceChannel)
+                    put("smsTimestampMs", t.smsTimestampMs)
                 }
             )
         }

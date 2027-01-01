@@ -24,12 +24,15 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         for ((sender, segments) in groupedBySender) {
             if (sender.isBlank()) continue
             val fullBody = segments.joinToString(separator = "") { it.messageBody.orEmpty() }
+            val smsTs = segments.map { it.timestampMillis }.filter { it > 0L }.minOrNull()
+                ?: System.currentTimeMillis()
             AutoReplyDispatcher.onIncomingSms(
                 context = context,
                 channel = "短信广播",
                 sender = sender,
                 body = fullBody,
-                subId = subId
+                subId = subId,
+                smsTimestampMs = smsTs
             )
         }
     }

@@ -21,44 +21,69 @@ class ReplyPersistenceCoreTest {
     }
 
     @Test
-    fun partitionPendingTasksSeparatesDueRemainingAndExpired() {
+    fun partitionPendingTasksSeparatesDueRemainingAndExpiredByTenMinuteRule() {
         val now = 2_000_000L
-        val expiredTask = PendingReplyTask(
-            id = "expired",
+        val expiredByWatchdogDelay = PendingReplyTask(
+            id = "expired_watchdog",
             destination = "106582961",
             text = "111111",
             subId = 1,
-            dueAtMs = now - 35 * 60_000L,
-            createdAtMs = now - 36 * 60_000L,
-            sourceChannel = "广播"
+            dueAtMs = now - 14 * 60_000L,
+            createdAtMs = now - 15 * 60_000L,
+            sourceChannel = "广播",
+            smsTimestampMs = now - 15 * 60_000L
         )
-        val dueTask = PendingReplyTask(
+        val expiredByOriginalSmsAge = PendingReplyTask(
+            id = "expired_sms_age",
+            destination = "106582961",
+            text = "444444",
+            subId = 1,
+            dueAtMs = now - 1_000L,
+            createdAtMs = now - 60_000L,
+            sourceChannel = "补漏",
+            smsTimestampMs = now - (10 * 60_000L + 1_000L)
+        )
+        val dueWithinTenMin = PendingReplyTask(
             id = "due",
             destination = "106582961",
             text = "222222",
             subId = 1,
             dueAtMs = now - 1_000L,
             createdAtMs = now - 61_000L,
-            sourceChannel = "广播"
+            sourceChannel = "广播",
+            smsTimestampMs = now - 9 * 60_000L
         )
-        val futureTask = PendingReplyTask(
+        val futureWithinTenMin = PendingReplyTask(
             id = "future",
             destination = "106582961",
             text = "333333",
             subId = 2,
             dueAtMs = now + 45_000L,
             createdAtMs = now - 15_000L,
-            sourceChannel = "补漏"
+            sourceChannel = "补漏",
+            smsTimestampMs = now - 2 * 60_000L
         )
 
         val plan = ReplyPersistenceCore.partitionPendingTasks(
-            tasks = listOf(futureTask, expiredTask, dueTask),
+            tasks = listOf(futureWithinTenMin, expiredByWatchdogDelay, expiredByOriginalSmsAge, dueWithinTenMin),
             nowMs = now
         )
 
-        assertEquals(listOf("expired"), plan.expired.map { it.id })
+        assertEquals(listOf("expired_watchdog", "expired_sms_age"), plan.expired.map { it.id })
         assertEquals(listOf("due"), plan.dueNow.map { it.id })
         assertEquals(listOf("future"), plan.remaining.map { it.id })
+    }
+
+    @Test
+    fun isSmsExpiredEnforcesStrictTenMinuteCutoff() {
+        val now = 5_000_000L
+        val tenMin = 10 * 60_000L
+
+        assertFalse(ReplyPersistenceCore.isSmsExpired(now - tenMin, now))
+        assertTrue(ReplyPersistenceCore.isSmsExpired(now - tenMin - 1L, now))
+        assertTrue(ReplyPersistenceCore.isSmsExpired(now - 15 * 60_000L, now))
+        assertFalse(ReplyPersistenceCore.isSmsExpired(0L, now))
+        assertFalse(ReplyPersistenceCore.isSmsExpired(now + 5_000L, now))
     }
 
     @Test

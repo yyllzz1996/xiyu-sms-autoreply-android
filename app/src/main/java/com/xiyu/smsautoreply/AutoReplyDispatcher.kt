@@ -5,14 +5,15 @@ import android.util.Log
 
 object AutoReplyDispatcher {
     private const val TAG = "AutoReplyDispatcher"
-    const val DEFAULT_CATCHUP_WINDOW_MS = 10 * 60_000L
+    const val DEFAULT_CATCHUP_WINDOW_MS = ReplyPersistenceCore.MAX_REPLY_AGE_MS
 
     fun onIncomingSms(
         context: Context,
         channel: String,
         sender: String,
         body: String,
-        subId: Int = -1
+        subId: Int = -1,
+        smsTimestampMs: Long = System.currentTimeMillis()
     ) {
         val cleanSender = sender.trim()
         val cleanBody = body.trim()
@@ -20,6 +21,7 @@ object AutoReplyDispatcher {
 
         val appCtx = context.applicationContext
         val nowMs = System.currentTimeMillis()
+        val effectiveSmsTs = if (smsTimestampMs > 0L) smsTimestampMs else nowMs
         val normalizedSender = RuleEngine.normalizePhone(cleanSender)
         val isFirstTime = ReplyPersistenceStore.tryMarkHandled(
             context = appCtx,
@@ -32,8 +34,24 @@ object AutoReplyDispatcher {
             return
         }
 
+        if (ReplyPersistenceCore.isSmsExpired(effectiveSmsTs, nowMs)) {
+            val ageMin = ((nowMs - effectiveSmsTs) / 60_000L).coerceAtLeast(10L)
+            Log.i(TAG, "[$channel] 来信距今已超过 10 分钟（约 ${ageMin} 分钟），按已过期跳过：$cleanSender")
+            ExecutionLogStore.append(
+                context = appCtx,
+                channel = channel,
+                sender = cleanSender,
+                subId = subId,
+                summary = "已过期不再回复",
+                detail = "来信距今已超 10 分钟（约 ${ageMin} 分钟前），按已过期跳过：${cleanBody.take(30)}",
+                success = false,
+                timestampMs = nowMs
+            )
+            return
+        }
+
         RuleEngine.ensureInitialized(appCtx)
-        SmsHelper.recordIncomingSms(appCtx, cleanSender, cleanBody, nowMs, subId)
+        SmsHelper.recordIncomingSms(appCtx, cleanSender, cleanBody, effectiveSmsTs, subId)
 
         val decision = RuleEngine.evaluate(sender = cleanSender, body = cleanBody)
         Log.i(TAG, "[$channel] 收到来自 $cleanSender (subId=$subId) 的短信，决策：${decision.reason}")
@@ -60,7 +78,8 @@ object AutoReplyDispatcher {
                 subId = subId,
                 delaySeconds = delaySec,
                 sourceChannel = channel,
-                nowMs = nowMs
+                nowMs = nowMs,
+                smsTimestampMs = effectiveSmsTs
             )
 
             val startResult = AutoReplyForegroundService.triggerPendingDrain(
@@ -102,8 +121,8 @@ object AutoReplyDispatcher {
                 channel = trigger,
                 sender = expired.destination,
                 subId = expired.subId,
-                summary = "待发任务超时已跳过",
-                detail = "超过 30 分钟未发出，已放弃：${expired.text.take(24)}",
+                summary = "已过期不再回复",
+                detail = "距离来信超过 10 分钟，按已过期跳过：${expired.text.take(24)}",
                 success = false
             )
         }
@@ -116,6 +135,7 @@ object AutoReplyDispatcher {
 
     /**
      * 补漏扫描：扫描最近 windowMs（默认 10 分钟）内收件箱短信，补处理进程被杀期间漏掉的消息。
+     * 超过 10 分钟的短信按已过期处理，不再回复。
      * 返回本轮扫描到的候选短信数量（去重后仅处理未处理过的）。
      */
     fun runCatchUpScan(
@@ -143,14 +163,15 @@ object AutoReplyDispatcher {
                 RuleEngine.normalizePhone(sms.sender),
                 sms.body
             )
-            // onIncomingSms 内部自带持久化去重，重复调用完全幂等
+            // onIncomingSms 内部自带持久化去重与 10 分钟过期校验，重复调用完全幂等
             Log.d(TAG, "[$trigger] 补漏检查短信 key=$beforeKey ts=${sms.timestampMs}")
             onIncomingSms(
                 context = appCtx,
                 channel = "补漏扫描($trigger)",
                 sender = sms.sender,
                 body = sms.body,
-                subId = sms.subId
+                subId = sms.subId,
+                smsTimestampMs = sms.timestampMs
             )
             processed++
         }

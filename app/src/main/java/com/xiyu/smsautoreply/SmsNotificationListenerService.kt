@@ -42,6 +42,7 @@ class SmsNotificationListenerService : NotificationListenerService() {
 
         if (title.isBlank() || body.isBlank()) return
 
+        val notifPostTime = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
         // 延迟 1500ms 再兜底分发，让主通道 SMS_RECEIVED 广播（携带精确 subId 卡槽）优先处理并去重
         handler.postDelayed({
             AutoReplyDispatcher.onIncomingSms(
@@ -49,7 +50,8 @@ class SmsNotificationListenerService : NotificationListenerService() {
                 channel = "通知兜底",
                 sender = title,
                 body = body,
-                subId = -1
+                subId = -1,
+                smsTimestampMs = notifPostTime
             )
         }, 1500L)
     }
