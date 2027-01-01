@@ -169,4 +169,19 @@ class ReplyPersistenceCoreTest {
         assertEquals(5, noPerm.effectiveSubId)
         assertEquals(null, noPerm.fallbackReason)
     }
+
+    @Test
+    fun sentStatusReceiverMapsRateLimitAndNoDefaultSmsAppErrors() {
+        val (limitMsg, limitOk) = SmsSentStatusReceiver.resolveStatus(
+            android.telephony.SmsManager.RESULT_ERROR_LIMIT_EXCEEDED
+        )
+        assertFalse(limitOk)
+        assertTrue(limitMsg.contains("限流"))
+
+        val (noDefaultMsg, noDefaultOk) = SmsSentStatusReceiver.resolveStatus(
+            android.telephony.SmsManager.RESULT_NO_DEFAULT_SMS_APP
+        )
+        assertFalse(noDefaultOk)
+        assertTrue(noDefaultMsg.contains("默认短信应用"))
+    }
 }
