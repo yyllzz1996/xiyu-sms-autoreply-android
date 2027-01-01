@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -136,10 +137,20 @@ class AutoReplyForegroundService : Service() {
     private fun buildNotification(): Notification {
         RuleEngine.ensureInitialized(this)
         val activeCount = RuleEngine.getRules().count { it.enabled }
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_email)
             .setContentTitle("息语短信自动回复运行中")
             .setContentText("已启用 $activeCount 条规则 · 双卡原路与兜底监听就绪")
+            .setContentIntent(openPendingIntent)
             .setOngoing(true)
             .build()
     }
