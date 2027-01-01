@@ -33,6 +33,8 @@ internal object ReplyPersistenceCore {
     const val MAX_PENDING_TASKS = 50
     const val MAX_REPLY_AGE_MS = 10 * 60_000L
     const val PENDING_EXPIRY_MS = MAX_REPLY_AGE_MS
+    const val EXPIRED_STATS_WINDOW_MS = 7L * 24 * 60 * 60_000L
+    const val MAX_EXPIRED_TIMESTAMPS = 200
 
     fun buildDedupKey(normalizedSender: String, body: String): String {
         return "$normalizedSender|${body.trim().hashCode()}"
@@ -45,6 +47,17 @@ internal object ReplyPersistenceCore {
     ): Boolean {
         if (smsTimestampMs <= 0L) return false
         return (nowMs - smsTimestampMs) > maxAgeMs
+    }
+
+    fun pruneExpiredTimestamps(
+        timestamps: List<Long>,
+        nowMs: Long,
+        windowMs: Long = EXPIRED_STATS_WINDOW_MS
+    ): List<Long> {
+        return timestamps
+            .filter { ts -> ts > 0L && (nowMs - ts) in 0..windowMs }
+            .sortedDescending()
+            .take(MAX_EXPIRED_TIMESTAMPS)
     }
 
     fun pruneHandled(
@@ -114,6 +127,7 @@ object ReplyPersistenceStore {
     private const val KEY_LAST_WATCHDOG_AT = "last_watchdog_at_ms"
     private const val KEY_EXPIRED_SKIP_COUNT = "expired_skip_count"
     private const val KEY_LAST_EXPIRED_SKIP_AT = "last_expired_skip_at_ms"
+    private const val KEY_EXPIRED_TIMESTAMPS_JSON = "expired_skip_timestamps_json"
     private val lock = Any()
 
     fun ensureMonitoringBaseline(context: Context, nowMs: Long = System.currentTimeMillis()): Long {
@@ -240,33 +254,88 @@ object ReplyPersistenceStore {
     fun recordExpiredSkip(context: Context, nowMs: Long = System.currentTimeMillis()) {
         synchronized(lock) {
             val p = prefs(context)
-            val nextCount = p.getInt(KEY_EXPIRED_SKIP_COUNT, 0) + 1
-            p.edit()
-                .putInt(KEY_EXPIRED_SKIP_COUNT, nextCount)
-                .putLong(KEY_LAST_EXPIRED_SKIP_AT, nowMs)
-                .apply()
+            val current = loadPrunedExpiredTimestampsLocked(p, nowMs)
+            val updated = ReplyPersistenceCore.pruneExpiredTimestamps(listOf(nowMs) + current, nowMs)
+            persistExpiredTimestampsLocked(p, updated)
         }
     }
 
-    fun getExpiredSkipCount(context: Context): Int {
+    fun getExpiredSkipCount(context: Context, nowMs: Long = System.currentTimeMillis()): Int {
         synchronized(lock) {
-            return prefs(context).getInt(KEY_EXPIRED_SKIP_COUNT, 0)
+            val p = prefs(context)
+            return loadPrunedExpiredTimestampsLocked(p, nowMs).size
         }
     }
 
-    fun getLastExpiredSkipAt(context: Context): Long {
+    fun getLastExpiredSkipAt(context: Context, nowMs: Long = System.currentTimeMillis()): Long {
         synchronized(lock) {
-            return prefs(context).getLong(KEY_LAST_EXPIRED_SKIP_AT, 0L)
+            val p = prefs(context)
+            return loadPrunedExpiredTimestampsLocked(p, nowMs).firstOrNull() ?: 0L
         }
     }
 
     fun resetExpiredSkipStats(context: Context) {
         synchronized(lock) {
             prefs(context).edit()
+                .remove(KEY_EXPIRED_TIMESTAMPS_JSON)
                 .putInt(KEY_EXPIRED_SKIP_COUNT, 0)
                 .putLong(KEY_LAST_EXPIRED_SKIP_AT, 0L)
                 .apply()
         }
+    }
+
+    private fun loadPrunedExpiredTimestampsLocked(
+        p: android.content.SharedPreferences,
+        nowMs: Long
+    ): List<Long> {
+        val rawJson = p.getString(KEY_EXPIRED_TIMESTAMPS_JSON, null)
+        if (!rawJson.isNullOrBlank()) {
+            val parsed = readExpiredTimestampsLocked(rawJson)
+            val pruned = ReplyPersistenceCore.pruneExpiredTimestamps(parsed, nowMs)
+            if (pruned.size != parsed.size) {
+                persistExpiredTimestampsLocked(p, pruned)
+            }
+            return pruned
+        }
+        // 兼容旧版本累计计数：若最近一次过期仍在 7 天内则迁移，否则自动清零
+        val legacyCount = p.getInt(KEY_EXPIRED_SKIP_COUNT, 0)
+        val legacyLastAt = p.getLong(KEY_LAST_EXPIRED_SKIP_AT, 0L)
+        if (legacyCount > 0 && legacyLastAt > 0L) {
+            val migrated = ReplyPersistenceCore.pruneExpiredTimestamps(
+                List(legacyCount.coerceAtMost(ReplyPersistenceCore.MAX_EXPIRED_TIMESTAMPS)) { legacyLastAt },
+                nowMs
+            )
+            persistExpiredTimestampsLocked(p, migrated)
+            return migrated
+        }
+        return emptyList()
+    }
+
+    private fun persistExpiredTimestampsLocked(
+        p: android.content.SharedPreferences,
+        timestamps: List<Long>
+    ) {
+        val arr = JSONArray()
+        for (ts in timestamps) {
+            arr.put(ts)
+        }
+        p.edit()
+            .putString(KEY_EXPIRED_TIMESTAMPS_JSON, arr.toString())
+            .putInt(KEY_EXPIRED_SKIP_COUNT, timestamps.size)
+            .putLong(KEY_LAST_EXPIRED_SKIP_AT, timestamps.firstOrNull() ?: 0L)
+            .apply()
+    }
+
+    private fun readExpiredTimestampsLocked(jsonStr: String): List<Long> {
+        return runCatching {
+            val arr = JSONArray(jsonStr)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val ts = arr.optLong(i, 0L)
+                    if (ts > 0L) add(ts)
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun prefs(context: Context) =

@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Telephony
 import android.telephony.SmsManager
+import android.telephony.SubscriptionManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
@@ -20,6 +21,41 @@ data class RecentSmsItem(
     val timestampMs: Long,
     val subId: Int = -1
 )
+
+internal data class SubIdResolution(
+    val effectiveSubId: Int,
+    val fallbackReason: String? = null
+)
+
+internal object SmsSendCore {
+    fun resolveEffectiveSubId(
+        requestedSubId: Int,
+        activeSubIds: Set<Int>?,
+        defaultSmsSubId: Int
+    ): SubIdResolution {
+        val validDefault = defaultSmsSubId.takeIf {
+            it > 0 && (activeSubIds == null || it in activeSubIds)
+        } ?: -1
+
+        if (requestedSubId <= 0) {
+            return SubIdResolution(effectiveSubId = validDefault)
+        }
+
+        if (activeSubIds != null && requestedSubId !in activeSubIds) {
+            val fallbackSubId = when {
+                validDefault > 0 -> validDefault
+                activeSubIds.size == 1 -> activeSubIds.first()
+                else -> -1
+            }
+            return SubIdResolution(
+                effectiveSubId = fallbackSubId,
+                fallbackReason = "原卡槽 subId=$requestedSubId 已失效，已切换至默认卡(subId=$fallbackSubId)"
+            )
+        }
+
+        return SubIdResolution(effectiveSubId = requestedSubId)
+    }
+}
 
 object SmsHelper {
     private const val TAG = "XiyuSmsHelper"
@@ -54,29 +90,89 @@ object SmsHelper {
             return Result.failure(SecurityException("尚未授予发送短信权限（SEND_SMS）"))
         }
 
+        val activeSubIds = queryActiveSubIds(context)
+        val defaultSmsSubId = runCatching {
+            SubscriptionManager.getDefaultSmsSubscriptionId()
+        }.getOrDefault(-1)
+        val resolution = SmsSendCore.resolveEffectiveSubId(
+            requestedSubId = subId,
+            activeSubIds = activeSubIds,
+            defaultSmsSubId = defaultSmsSubId
+        )
+        val effectiveSubId = resolution.effectiveSubId
+        resolution.fallbackReason?.let { reason ->
+            Log.w(TAG, "$destination: $reason")
+            ExecutionLogStore.append(
+                context = context,
+                channel = "双卡校验",
+                sender = destination,
+                subId = effectiveSubId,
+                summary = "原卡槽无效，已自动回退默认卡",
+                detail = reason,
+                success = true
+            )
+        }
+
         return runCatching {
-            val smsManager = resolveSmsManager(context, subId)
-            val sentIntent = createSentPendingIntent(context, destination, subId, text.take(20))
+            val smsManager = resolveSmsManager(context, effectiveSubId)
             val parts = smsManager.divideMessage(text)
             if (parts.size > 1) {
-                val sentIntents = ArrayList<PendingIntent>().apply { add(sentIntent) }
+                val sentIntents = ArrayList<PendingIntent>(parts.size)
+                for (i in parts.indices) {
+                    sentIntents.add(
+                        createSentPendingIntent(
+                            context = context,
+                            destination = destination,
+                            subId = effectiveSubId,
+                            preview = parts[i].take(20),
+                            partIndex = i + 1,
+                            partCount = parts.size
+                        )
+                    )
+                }
                 smsManager.sendMultipartTextMessage(destination, null, parts, sentIntents, null)
             } else {
+                val sentIntent = createSentPendingIntent(
+                    context = context,
+                    destination = destination,
+                    subId = effectiveSubId,
+                    preview = text.take(20),
+                    partIndex = 1,
+                    partCount = 1
+                )
                 smsManager.sendTextMessage(destination, null, text, sentIntent, null)
             }
-            Log.i(TAG, "已提交发送至 $destination (subId=$subId)：${text.take(24)}")
+            Log.i(TAG, "已提交发送至 $destination (subId=$effectiveSubId, parts=${parts.size})：${text.take(24)}")
             Unit
         }.onFailure { err ->
             ExecutionLogStore.append(
                 context = context,
                 channel = "发送",
                 sender = destination,
-                subId = subId,
+                subId = effectiveSubId,
                 summary = "提交发送异常：${err.message ?: err.javaClass.simpleName}",
                 detail = "预览：${text.take(20)}",
                 success = false
             )
         }
+    }
+
+    private fun queryActiveSubIds(context: Context): Set<Int>? {
+        val hasPhonePerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPhonePerm) return null
+
+        return runCatching {
+            val manager = context.getSystemService(SubscriptionManager::class.java)
+            val list = manager?.activeSubscriptionInfoList
+            if (list.isNullOrEmpty()) {
+                null
+            } else {
+                list.map { it.subscriptionId }.filter { it > 0 }.toSet().takeIf { it.isNotEmpty() }
+            }
+        }.getOrNull()
     }
 
     private fun resolveSmsManager(context: Context, subId: Int): SmsManager {
@@ -109,12 +205,16 @@ object SmsHelper {
         context: Context,
         destination: String,
         subId: Int,
-        preview: String
+        preview: String,
+        partIndex: Int = 1,
+        partCount: Int = 1
     ): PendingIntent {
         val intent = Intent(context.applicationContext, SmsSentStatusReceiver::class.java).apply {
             putExtra(SmsSentStatusReceiver.EXTRA_DESTINATION, destination)
             putExtra(SmsSentStatusReceiver.EXTRA_SUB_ID, subId)
             putExtra(SmsSentStatusReceiver.EXTRA_PREVIEW, preview)
+            putExtra(SmsSentStatusReceiver.EXTRA_PART_INDEX, partIndex)
+            putExtra(SmsSentStatusReceiver.EXTRA_PART_COUNT, partCount)
         }
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val reqCode = requestCodeGen.incrementAndGet()

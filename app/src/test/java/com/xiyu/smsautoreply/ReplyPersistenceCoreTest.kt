@@ -103,4 +103,70 @@ class ReplyPersistenceCoreTest {
             ReplyPersistenceCore.computeEffectiveCatchUpSince(now, tenMin, oldBaseline)
         )
     }
+
+    @Test
+    fun expiredSkipTimestampsAutoPruneAfterSevenDays() {
+        val dayMs = 24L * 60 * 60_000L
+        val now = 20 * dayMs
+        val recent1 = now - 1 * dayMs
+        val boundary7d = now - 7 * dayMs
+        val olderThan7d = now - 7 * dayMs - 1L
+
+        val pruned = ReplyPersistenceCore.pruneExpiredTimestamps(
+            timestamps = listOf(olderThan7d, boundary7d, recent1),
+            nowMs = now
+        )
+        assertEquals(listOf(recent1, boundary7d), pruned)
+
+        val allExpired = ReplyPersistenceCore.pruneExpiredTimestamps(
+            timestamps = listOf(olderThan7d, now - 10 * dayMs),
+            nowMs = now
+        )
+        assertTrue(allExpired.isEmpty())
+    }
+
+    @Test
+    fun resolveEffectiveSubIdValidatesActiveSimsAndFallsBackSafely() {
+        val active = setOf(2, 5)
+
+        val valid = SmsSendCore.resolveEffectiveSubId(
+            requestedSubId = 5,
+            activeSubIds = active,
+            defaultSmsSubId = 2
+        )
+        assertEquals(5, valid.effectiveSubId)
+        assertEquals(null, valid.fallbackReason)
+
+        val stale = SmsSendCore.resolveEffectiveSubId(
+            requestedSubId = 9,
+            activeSubIds = active,
+            defaultSmsSubId = 2
+        )
+        assertEquals(2, stale.effectiveSubId)
+        assertTrue(stale.fallbackReason != null)
+
+        val staleSingleSim = SmsSendCore.resolveEffectiveSubId(
+            requestedSubId = 9,
+            activeSubIds = setOf(4),
+            defaultSmsSubId = -1
+        )
+        assertEquals(4, staleSingleSim.effectiveSubId)
+        assertTrue(staleSingleSim.fallbackReason != null)
+
+        val unspecified = SmsSendCore.resolveEffectiveSubId(
+            requestedSubId = -1,
+            activeSubIds = active,
+            defaultSmsSubId = 2
+        )
+        assertEquals(2, unspecified.effectiveSubId)
+        assertEquals(null, unspecified.fallbackReason)
+
+        val noPerm = SmsSendCore.resolveEffectiveSubId(
+            requestedSubId = 5,
+            activeSubIds = null,
+            defaultSmsSubId = 2
+        )
+        assertEquals(5, noPerm.effectiveSubId)
+        assertEquals(null, noPerm.fallbackReason)
+    }
 }

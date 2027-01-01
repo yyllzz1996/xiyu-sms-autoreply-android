@@ -13,8 +13,10 @@ class SmsSentStatusReceiver : BroadcastReceiver() {
         val destination = intent.getStringExtra(EXTRA_DESTINATION).orEmpty()
         val subId = intent.getIntExtra(EXTRA_SUB_ID, -1)
         val preview = intent.getStringExtra(EXTRA_PREVIEW).orEmpty()
+        val partIndex = intent.getIntExtra(EXTRA_PART_INDEX, 1)
+        val partCount = intent.getIntExtra(EXTRA_PART_COUNT, 1)
 
-        val (summary, success) = when (resultCode) {
+        val (baseSummary, success) = when (resultCode) {
             Activity.RESULT_OK -> "系统回执：发送成功" to true
             SmsManager.RESULT_ERROR_SHORT_CODE_NOT_ALLOWED ->
                 "被系统拦截：短号/付费短信权限未设为始终允许" to false
@@ -27,6 +29,7 @@ class SmsSentStatusReceiver : BroadcastReceiver() {
             else -> "发送失败：未知错误码($resultCode)" to false
         }
 
+        val summary = if (partCount > 1) "$baseSummary（分片 $partIndex/$partCount）" else baseSummary
         val detail = "预览：$preview"
         Log.i(TAG, "$destination (subId=$subId) -> $summary | $detail")
         ExecutionLogStore.append(
@@ -45,5 +48,7 @@ class SmsSentStatusReceiver : BroadcastReceiver() {
         const val EXTRA_DESTINATION = "extra_destination"
         const val EXTRA_SUB_ID = "extra_sub_id"
         const val EXTRA_PREVIEW = "extra_preview"
+        const val EXTRA_PART_INDEX = "extra_part_index"
+        const val EXTRA_PART_COUNT = "extra_part_count"
     }
 }
